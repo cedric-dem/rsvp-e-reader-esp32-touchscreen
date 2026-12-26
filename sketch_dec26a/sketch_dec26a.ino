@@ -83,8 +83,8 @@ struct Language {
   const char *optionsItems[OPTIONS_COUNT];
   const char *themeNames[THEME_COUNT];
   const char *noCard, *emptyFolder;
-  const char *badVideo, *largeVideo;
-  const char *loading, *badImage, *largeImage;
+  const char *loading;
+  const char *reasons[REASON_COUNT];
 };
 
 const Language LANGUAGES[] = {
@@ -92,23 +92,50 @@ const Language LANGUAGES[] = {
    "Main menu", {"Browse files", "Options", "Shutdown"},
    "Options", {"Reverse screen", "Brightness", "Language", "Theme"},
    {"Dark", "Light", "Matrix", "Pastel", "Sepia", "Red", "Blue", "Amber"},
-   "No readable SD card", "Empty folder",
-   "Cannot play this video", "Larger than 320x172",
-   "Loading...", "Cannot display this image", "Image too large"},
+   "No readable SD card. Insert a card formatted as FAT32 (not exFAT), then open this menu again.", "Empty folder",
+   "Loading...",
+   {"The file cannot be read from the SD card. Is the card still in place?",
+    "This is not a JPEG file, despite its name. Convert it to JPEG.",
+    "Progressive JPEG: not supported. Save it again as a baseline JPEG.",
+    "Color layout not supported. Save it again as JPEG 4:2:0.",
+    "CMYK colors (for printing): not supported. Convert it to RGB.",
+    "The file is damaged or incomplete. Copy it to the card again.",
+    "Not enough memory: the image is too large. Reduce its size.",
+    "The video is larger than 320x172. Convert it to a smaller size.",
+    "No image was found in this video. Is it really an MJPEG file?",
+    "The decoder cannot handle this file."}},
   {"FR", " : ", "Vrai", "Faux",
    "Menu principal", {"Parcourir les fichiers", "Options", "Éteindre"},
    "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"},
    {"Sombre", "Clair", "Matrix", "Pastel", "Sépia", "Rouge", "Bleu", "Ambre"},
-   "Carte SD illisible ou absente", "Dossier vide",
-   "Vidéo illisible", "Plus grande que 320x172",
-   "Chargement...", "Image illisible", "Image trop grande"},
+   "Carte SD illisible ou absente. Insérez une carte formatée en FAT32 (pas exFAT), puis rouvrez ce menu.", "Dossier vide",
+   "Chargement...",
+   {"Lecture du fichier impossible. La carte SD est-elle toujours en place ?",
+    "Ce n'est pas un fichier JPEG, malgré son nom. Convertissez-le en JPEG.",
+    "JPEG progressif : non géré. Réenregistrez-le en JPEG standard (baseline).",
+    "Format de couleurs non géré. Réenregistrez l'image en JPEG 4:2:0.",
+    "Couleurs CMJN (impression) : non gérées. Convertissez l'image en RVB.",
+    "Fichier abîmé ou incomplet. Copiez-le de nouveau sur la carte.",
+    "Mémoire insuffisante : image trop grande. Réduisez sa taille.",
+    "La vidéo dépasse 320x172. Convertissez-la dans une taille plus petite.",
+    "Aucune image trouvée dans cette vidéo. Est-ce bien un fichier MJPEG ?",
+    "Le décodeur ne peut pas lire ce fichier."}},
   {"ES", ": ", "Verdadero", "Falso",
    "Menú principal", {"Explorar archivos", "Opciones", "Apagar"},
    "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"},
    {"Oscuro", "Claro", "Matrix", "Pastel", "Sepia", "Rojo", "Azul", "Ámbar"},
-   "Tarjeta SD ausente o ilegible", "Carpeta vacía",
-   "Vídeo ilegible", "Mayor que 320x172",
-   "Cargando...", "Imagen ilegible", "Imagen demasiado grande"},
+   "Tarjeta SD ausente o ilegible. Inserte una tarjeta en formato FAT32 (no exFAT) y vuelva a abrir este menú.", "Carpeta vacía",
+   "Cargando...",
+   {"No se puede leer el archivo. ¿Sigue la tarjeta SD en su sitio?",
+    "No es un archivo JPEG, a pesar de su nombre. Conviértalo a JPEG.",
+    "JPEG progresivo: no compatible. Guárdelo de nuevo como JPEG estándar (baseline).",
+    "Formato de color no compatible. Guarde la imagen como JPEG 4:2:0.",
+    "Colores CMYK (impresión): no compatibles. Convierta la imagen a RGB.",
+    "Archivo dañado o incompleto. Cópielo de nuevo en la tarjeta.",
+    "Memoria insuficiente: imagen demasiado grande. Reduzca su tamaño.",
+    "El vídeo supera 320x172. Conviértalo a un tamaño menor.",
+    "No hay ninguna imagen en este vídeo. ¿Es realmente un archivo MJPEG?",
+    "El decodificador no puede leer este archivo."}},
 };
 const int LANGUAGE_COUNT = sizeof(LANGUAGES) / sizeof(LANGUAGES[0]);
 int language = 0;  // position in LANGUAGES
@@ -279,6 +306,27 @@ String fitText(String text, int maxWidth) {
   return text + "...";
 }
 
+// Draws a text on as many lines as needed, using the current font. Returns the position of the line after it.
+int drawParagraph(int y, int lineHeight, const String &text) {
+  const int maxWidth = WIDTH - 2 * ITEM_MARGIN;
+  String line;
+  for (int start = 0; start < (int)text.length();) {
+    int space = text.indexOf(' ', start);
+    if (space < 0) space = text.length();
+    String word = text.substring(start, space);
+    start = space + 1;
+    String longer = line.length() ? line + " " + word : word;
+    if (line.length() && u8g2_GetUTF8Width(&canvas, longer.c_str()) > maxWidth) {
+      drawCentered(y, line.c_str());
+      y += lineHeight;
+      longer = word;
+    }
+    line = longer;
+  }
+  drawCentered(y, fitText(line, maxWidth).c_str());
+  return y + lineHeight;
+}
+
 String menuTitle() {
   const Language &lang = LANGUAGES[language];
   if (menu == &mainMenu) return lang.mainTitle;
@@ -347,7 +395,7 @@ void drawMenu() {
 
   // Texts, and box of the selected item
   u8g2_SetFont(&canvas, u8g2_font_helvB14_tf);
-  if (menu->count == 0) drawCentered((ITEMS_TOP + ITEMS_BOTTOM + ITEM_TEXT_HEIGHT) / 2, folderReadable ? lang.emptyFolder : lang.noCard);
+  if (menu->count == 0) drawParagraph(ITEMS_TOP + 22, 20, folderReadable ? lang.emptyFolder : lang.noCard);
   for (int i = menu->first; i < last; i++) {
     int top = ITEMS_TOP + (i - menu->first) * (height + ITEM_GAP);
     if (i == menu->selected) {
@@ -369,8 +417,8 @@ bool isVideo(String name) {
   return name.endsWith(".mjpeg") || name.endsWith(".mjpg");
 }
 
-// Shows a message under a title
-void drawMessage(const String &title, const char *message) {
+// Shows a message under a title, with some details in a smaller font
+void drawMessage(const String &title, const String &message, const String &details) {
   const Theme &colors = THEMES[theme];
   std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
   u8g2_ClearBuffer(&canvas);
@@ -379,38 +427,47 @@ void drawMessage(const String &title, const char *message) {
   drawCentered(28, fitText(title, WIDTH - 2 * ITEM_MARGIN).c_str());
   u8g2_DrawHLine(&canvas, ITEM_MARGIN, 38, WIDTH - 2 * ITEM_MARGIN);
   u8g2_SetFont(&canvas, u8g2_font_helvB14_tf);
-  drawCentered((ITEMS_TOP + ITEMS_BOTTOM + ITEM_TEXT_HEIGHT) / 2, message);
+  int y = drawParagraph(60, 20, message);
+  u8g2_SetFont(&canvas, u8g2_font_helvR12_tf);
+  drawParagraph(y + 4, 16, details);
   paintLayer(colors.accent);
   sendPixels();
 }
 
-// Same, for 5 seconds or until a click
-void showMessage(const String &title, const char *message) {
-  drawMessage(title, message);
-  nextClicks(5000);
+// Explains an error until a click. The details are in errorDetails.
+void showError(const String &path, Reason reason) {
+  drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].reasons[reason], errorDetails);
+  while (nextClicks(1000) == 0) {}
 }
 
-// Decodes one JPEG into "pixels". Returns nullptr, or the message to show if it failed.
-const char *decodeJpeg(uint8_t *data, size_t size, int *w, int *h) {
-  const Language &lang = LANGUAGES[language];
+// Decodes one image of a video into "pixels". Returns REASON_NONE if it worked.
+Reason decodeFrame(uint8_t *data, size_t size, int *w, int *h) {
   jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
   config.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;  // byte order expected by the screen
   jpeg_dec_handle_t decoder = nullptr;
-  if (jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK) return lang.badVideo;
+  jpeg_error_t error = jpeg_dec_open(&config, &decoder);
+  if (error != JPEG_ERR_OK) return jpegFailure(data, size, "open", error);
 
   jpeg_dec_io_t io = {};
   io.inbuf = data;
   io.inbuf_len = size;
   io.outbuf = (uint8_t *)pixels;
   jpeg_dec_header_info_t info = {};
-  const char *error = nullptr;
-  if (jpeg_dec_parse_header(decoder, &io, &info) != JPEG_ERR_OK) error = lang.badVideo;
-  else if (info.width > WIDTH || info.height > HEIGHT) error = lang.largeVideo;
-  else if (jpeg_dec_process(decoder, &io) != JPEG_ERR_OK) error = lang.badVideo;
+  Reason reason = REASON_NONE;
+  error = jpeg_dec_parse_header(decoder, &io, &info);
+  if (error != JPEG_ERR_OK) {
+    reason = jpegFailure(data, size, "header", error);
+  } else if (info.width > WIDTH || info.height > HEIGHT) {
+    jpegFailure(data, size, "size", 0);
+    reason = REASON_VIDEO_SIZE;
+  } else {
+    error = jpeg_dec_process(decoder, &io);
+    if (error != JPEG_ERR_OK) reason = jpegFailure(data, size, "decode", error);
+  }
   jpeg_dec_close(decoder);
   *w = info.width;
   *h = info.height;
-  return error;
+  return reason;
 }
 
 // An MJPEG file is a series of JPEGs, each one starting with FF D8 and ending with FF D9
@@ -451,8 +508,8 @@ struct FrameReader {
 };
 
 // Plays the frames until the end of the video or 3 clicks.
-// Returns nullptr, or the message to show if nothing could be played.
-const char *playFrames(FrameReader &reader) {
+// Returns REASON_NONE, or the reason if nothing could be played.
+Reason playFrames(FrameReader &reader) {
   std::fill(pixels, pixels + WIDTH * HEIGHT, 0);
   sendPixels();
 
@@ -466,7 +523,7 @@ const char *playFrames(FrameReader &reader) {
     int32_t late;
     while (true) {
       int clicks = nextClicks(0);
-      if (clicks == 3) return nullptr;
+      if (clicks == 3) return REASON_NONE;
       if (clicks == 1) {
         paused = !paused;
         if (paused) pausedAt = millis();
@@ -479,15 +536,17 @@ const char *playFrames(FrameReader &reader) {
     if (late > FRAME_MS) continue;  // skips this frame to catch up
 
     int w, h;
-    const char *error = decodeJpeg(data, size, &w, &h);
-    if (error) {
+    Reason reason = decodeFrame(data, size, &w, &h);
+    if (reason != REASON_NONE) {
       if (shown) continue;  // a single damaged frame does not stop the video
-      return error;
+      return reason;
     }
     drawPixels((WIDTH - w) / 2, (HEIGHT - h) / 2, w, h);
     shown++;
   }
-  return shown ? nullptr : LANGUAGES[language].badVideo;
+  if (shown) return REASON_NONE;
+  errorDetails = String("File of ") + reader.file.size() / 1024 + " KB";
+  return REASON_NO_FRAME;
 }
 
 void playVideo(const String &path) {
@@ -496,13 +555,21 @@ void playVideo(const String &path) {
   reader.buffer = (uint8_t *)heap_caps_malloc(VIDEO_BUFFER_SIZE, MALLOC_CAP_SPIRAM);
   reader.chunk = (uint8_t *)heap_caps_malloc(VIDEO_CHUNK_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
 
-  const char *error = LANGUAGES[language].badVideo;
-  if (!reader.buffer || !reader.chunk) Serial.println("Not enough memory for the video (is PSRAM enabled?)");
-  else if (reader.file) error = playFrames(reader);
+  Reason reason;
+  if (!reader.file) {
+    errorDetails = "Cannot open the file";
+    reason = REASON_READ;
+  } else if (!reader.buffer || !reader.chunk) {
+    errorDetails = String("Free memory: ") + ESP.getFreePsram() / 1024 + " KB (is PSRAM enabled?)";
+    reason = REASON_MEMORY;
+  } else {
+    reason = playFrames(reader);
+  }
 
   heap_caps_free(reader.buffer);
   heap_caps_free(reader.chunk);
-  if (error) showMessage(path.substring(path.lastIndexOf('/') + 1), error);
+  reader.file.close();
+  if (reason != REASON_NONE) showError(path, reason);
 }
 
 // ---------- Images ----------
@@ -514,15 +581,13 @@ bool isImage(String name) {
 
 // Shows an image until 2 clicks (or 3, which go back everywhere else)
 void showImage(const String &path) {
-  const Language &lang = LANGUAGES[language];
-  String name = path.substring(path.lastIndexOf('/') + 1);
-  drawMessage(name, lang.loading);
+  drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].loading, "");
 
   std::fill(pixels, pixels + WIDTH * HEIGHT, 0);  // black around the image
   File file = SD_MMC.open(path);
-  ImageResult result = decodeImage(file, pixels, WIDTH, HEIGHT);
-  if (result != IMAGE_OK) {
-    showMessage(name, result == IMAGE_TOO_LARGE ? lang.largeImage : lang.badImage);
+  Reason reason = decodeImage(file, pixels, WIDTH, HEIGHT);
+  if (reason != REASON_NONE) {
+    showError(path, reason);
     return;
   }
   sendPixels();
