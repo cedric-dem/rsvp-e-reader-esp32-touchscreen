@@ -3,7 +3,7 @@
 // Arduino IDE board: "Waveshare ESP32-S3-LCD-1.47"
 // Library          : U8g2 (only used for its fonts and drawing functions)
 //
-// BOOT button: 1 click = selection down, 2 clicks and 3 clicks = nothing for now
+// BOOT button: 1 click = selection down, 2 clicks = open the selected item, 3 clicks = back
 
 #include <U8g2lib.h>
 #include "driver/spi_master.h"
@@ -32,13 +32,25 @@ const int MAX_CLICKS = 3;
 const uint16_t COLOR_BACKGROUND = 0x0000;
 const uint16_t COLOR_TEXT = 0xFFFF;
 
-// Main menu
-const char *const MENU_TITLE = "Main menu";
-const char *const MENU_ITEMS[] = {"Browse files", "Options", "Shutdown"};
-const int MENU_COUNT = sizeof(MENU_ITEMS) / sizeof(MENU_ITEMS[0]);
-const int ITEM_TOP = 48, ITEM_HEIGHT = 36, ITEM_SPACING = 41, ITEM_MARGIN = 12;
+// Menus
+struct Menu {
+  const char *title;
+  const char *const *items;
+  int count;
+  int selected;
+};
 
-int selectedItem = 0;
+const char *const MAIN_ITEMS[] = {"Browse files", "Options", "Shutdown"};
+const char *const OPTIONS_ITEMS[] = {"Reverse screen", "Brightness", "Language", "Theme"};
+enum { MAIN_BROWSE, MAIN_OPTIONS, MAIN_SHUTDOWN };  // same order as MAIN_ITEMS
+
+Menu mainMenu = {"Main menu", MAIN_ITEMS, sizeof(MAIN_ITEMS) / sizeof(MAIN_ITEMS[0]), 0};
+Menu optionsMenu = {"Options", OPTIONS_ITEMS, sizeof(OPTIONS_ITEMS) / sizeof(OPTIONS_ITEMS[0]), 0};
+Menu *menu = &mainMenu;  // the one on screen
+
+// The items share the space between ITEMS_TOP and ITEMS_BOTTOM
+const int ITEMS_TOP = 48, ITEMS_BOTTOM = 166, ITEM_GAP = 5, ITEM_MARGIN = 12;
+const int ITEM_TEXT_HEIGHT = 14;
 
 esp_lcd_panel_io_handle_t panelIo;
 esp_lcd_panel_handle_t panel;
@@ -115,30 +127,29 @@ void initScreen() {
   u8g2_SetFontMode(&canvas, 1);  // transparent text background
 }
 
-// ---------- Main menu ----------
-
-int itemTop(int item) {
-  return ITEM_TOP + item * ITEM_SPACING;
-}
+// ---------- Menus ----------
 
 void drawMenu() {
   u8g2_ClearBuffer(&canvas);
   u8g2_SetDrawColor(&canvas, 1);
 
   u8g2_SetFont(&canvas, u8g2_font_helvB18_tr);
-  u8g2_DrawStr(&canvas, (WIDTH - u8g2_GetStrWidth(&canvas, MENU_TITLE)) / 2, 28, MENU_TITLE);
+  u8g2_DrawStr(&canvas, (WIDTH - u8g2_GetStrWidth(&canvas, menu->title)) / 2, 28, menu->title);
   u8g2_DrawHLine(&canvas, ITEM_MARGIN, 38, WIDTH - 2 * ITEM_MARGIN);
 
   u8g2_SetFont(&canvas, u8g2_font_helvB14_tr);
-  for (int i = 0; i < MENU_COUNT; i++) {
-    int boxWidth = WIDTH - 2 * ITEM_MARGIN;
-    if (i == selectedItem) {
-      u8g2_DrawRBox(&canvas, ITEM_MARGIN, itemTop(i), boxWidth, ITEM_HEIGHT, 6);
+  int width = WIDTH - 2 * ITEM_MARGIN;
+  int height = (ITEMS_BOTTOM - ITEMS_TOP - (menu->count - 1) * ITEM_GAP) / menu->count;
+  for (int i = 0; i < menu->count; i++) {
+    const char *text = menu->items[i];
+    int top = ITEMS_TOP + i * (height + ITEM_GAP);
+    if (i == menu->selected) {
+      u8g2_DrawRBox(&canvas, ITEM_MARGIN, top, width, height, 6);
       u8g2_SetDrawColor(&canvas, 0);  // dark text on the filled box
     } else {
-      u8g2_DrawRFrame(&canvas, ITEM_MARGIN, itemTop(i), boxWidth, ITEM_HEIGHT, 6);
+      u8g2_DrawRFrame(&canvas, ITEM_MARGIN, top, width, height, 6);
     }
-    u8g2_DrawStr(&canvas, (WIDTH - u8g2_GetStrWidth(&canvas, MENU_ITEMS[i])) / 2, itemTop(i) + 25, MENU_ITEMS[i]);
+    u8g2_DrawStr(&canvas, (WIDTH - u8g2_GetStrWidth(&canvas, text)) / 2, top + (height + ITEM_TEXT_HEIGHT) / 2, text);
     u8g2_SetDrawColor(&canvas, 1);
   }
 
@@ -191,18 +202,25 @@ int readClicks(bool rawDown, uint32_t now) {
 
 // 1 click: selection down, back to the first item after the last one
 void onSingleClick() {
-  selectedItem = (selectedItem + 1) % MENU_COUNT;
+  menu->selected = (menu->selected + 1) % menu->count;
   drawMenu();
 }
 
-// 2 clicks
+// 2 clicks: open the selected item
 void onDoubleClick() {
-  // TODO: nothing for now
+  if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
+    optionsMenu.selected = 0;
+    menu = &optionsMenu;
+    drawMenu();
+  }
+  // TODO: the other items do nothing for now
 }
 
-// 3 clicks
+// 3 clicks: back to the main menu
 void onTripleClick() {
-  // TODO: nothing for now
+  if (menu == &mainMenu) return;
+  menu = &mainMenu;
+  drawMenu();
 }
 
 // ---------- Main ----------
