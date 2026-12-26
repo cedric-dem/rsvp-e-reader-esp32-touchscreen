@@ -55,6 +55,15 @@ const int ITEM_TEXT_HEIGHT = 14;
 
 bool screenReversed = false;  // true = rotated by 180 degrees
 
+const int BRIGHTNESS_LEVELS[] = {20, 40, 60, 80, 100};  // percent
+const int BRIGHTNESS_COUNT = sizeof(BRIGHTNESS_LEVELS) / sizeof(BRIGHTNESS_LEVELS[0]);
+int brightnessLevel = BRIGHTNESS_COUNT - 1;  // position in BRIGHTNESS_LEVELS
+
+// The backlight is dimmed by switching it on and off very fast (PWM)
+const int BACKLIGHT_FREQUENCY = 5000;  // Hz
+const int BACKLIGHT_BITS = 10;
+const int BACKLIGHT_MAX = (1 << BACKLIGHT_BITS) - 1;
+
 esp_lcd_panel_io_handle_t panelIo;
 esp_lcd_panel_handle_t panel;
 uint16_t *pixels;  // what is sent to the screen
@@ -87,9 +96,14 @@ void applyRotation() {
   ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, screenReversed, !screenReversed));
 }
 
+void applyBrightness() {
+  ledcWrite(LCD_BL, BACKLIGHT_MAX * BRIGHTNESS_LEVELS[brightnessLevel] / 100);
+}
+
 void initScreen() {
-  pinMode(LCD_BL, OUTPUT);
-  digitalWrite(LCD_BL, LOW);  // stays dark until the first menu is drawn
+  // The backlight stays off until the first menu is drawn
+  if (!ledcAttach(LCD_BL, BACKLIGHT_FREQUENCY, BACKLIGHT_BITS)) Serial.println("Cannot control the backlight");
+  ledcWrite(LCD_BL, 0);
 
   pixels = (uint16_t *)heap_caps_calloc(1, SCREEN_SIZE, MALLOC_CAP_DMA);
   if (!pixels) {
@@ -148,7 +162,12 @@ void drawMenu() {
   int width = WIDTH - 2 * ITEM_MARGIN;
   int height = (ITEMS_BOTTOM - ITEMS_TOP - (menu->count - 1) * ITEM_GAP) / menu->count;
   for (int i = 0; i < menu->count; i++) {
-    const char *text = menu->items[i];
+    char text[32];
+    if (menu == &optionsMenu && i == OPTIONS_BRIGHTNESS) {
+      snprintf(text, sizeof(text), "%s: %d%%", menu->items[i], BRIGHTNESS_LEVELS[brightnessLevel]);
+    } else {
+      snprintf(text, sizeof(text), "%s", menu->items[i]);
+    }
     int top = ITEMS_TOP + i * (height + ITEM_GAP);
     if (i == menu->selected) {
       u8g2_DrawRBox(&canvas, ITEM_MARGIN, top, width, height, 6);
@@ -223,6 +242,10 @@ void onDoubleClick() {
     screenReversed = !screenReversed;
     applyRotation();
     drawMenu();
+  } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_BRIGHTNESS) {
+    brightnessLevel = (brightnessLevel + 1) % BRIGHTNESS_COUNT;  // back to the minimum after the maximum
+    applyBrightness();
+    drawMenu();
   }
   // TODO: the other items do nothing for now
 }
@@ -242,7 +265,7 @@ void setup() {
   initScreen();
   drawMenu();
   ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
-  digitalWrite(LCD_BL, HIGH);
+  applyBrightness();
 }
 
 void loop() {
