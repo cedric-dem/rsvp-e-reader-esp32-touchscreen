@@ -31,7 +31,6 @@ const int MAX_CLICKS = 3;
 // Colors (RGB565)
 const uint16_t COLOR_BACKGROUND = 0x0000;
 const uint16_t COLOR_TEXT = 0xFFFF;
-const uint16_t COLOR_SELECTION = 0xFD20;  // orange
 
 // Main menu
 const char *const MENU_TITLE = "Main menu";
@@ -143,12 +142,10 @@ void drawMenu() {
     u8g2_SetDrawColor(&canvas, 1);
   }
 
-  // 1 bit per pixel -> colors. The rows of the selected item get the selection color.
+  // 1 bit per pixel -> colors. The screen expects the high byte first.
+  uint16_t on = __builtin_bswap16(COLOR_TEXT);
+  uint16_t off = __builtin_bswap16(COLOR_BACKGROUND);
   for (int y = 0; y < HEIGHT; y++) {
-    bool selectedRow = y >= itemTop(selectedItem) && y < itemTop(selectedItem) + ITEM_HEIGHT;
-    // The screen expects the high byte first
-    uint16_t on = __builtin_bswap16(selectedRow ? COLOR_SELECTION : COLOR_TEXT);
-    uint16_t off = __builtin_bswap16(COLOR_BACKGROUND);
     for (int x = 0; x < WIDTH; x++) {
       bool lit = canvasBuffer[(y / 8) * WIDTH + x] & (1 << (y % 8));
       pixels[y * WIDTH + x] = lit ? on : off;
