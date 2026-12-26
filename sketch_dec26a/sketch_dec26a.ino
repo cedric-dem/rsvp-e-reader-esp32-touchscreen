@@ -32,21 +32,43 @@ const int MAX_CLICKS = 3;
 const uint16_t COLOR_BACKGROUND = 0x0000;
 const uint16_t COLOR_TEXT = 0xFFFF;
 
+// Menu items, in the order of the screen
+enum { MAIN_BROWSE, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
+enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
+
+// Texts
+struct Language {
+  const char *code;
+  const char *separator;  // between an option and its value
+  const char *trueText, *falseText;
+  const char *mainTitle;
+  const char *mainItems[MAIN_COUNT];
+  const char *optionsTitle;
+  const char *optionsItems[OPTIONS_COUNT];
+};
+
+const Language LANGUAGES[] = {
+  {"EN", ": ", "True", "False",
+   "Main menu", {"Browse files", "Options", "Shutdown"},
+   "Options", {"Reverse screen", "Brightness", "Language", "Theme"}},
+  {"FR", " : ", "Vrai", "Faux",
+   "Menu principal", {"Parcourir les fichiers", "Options", "Éteindre"},
+   "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"}},
+  {"ES", ": ", "Verdadero", "Falso",
+   "Menú principal", {"Explorar archivos", "Opciones", "Apagar"},
+   "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"}},
+};
+const int LANGUAGE_COUNT = sizeof(LANGUAGES) / sizeof(LANGUAGES[0]);
+int language = 0;  // position in LANGUAGES
+
 // Menus
 struct Menu {
-  const char *title;
-  const char *const *items;
   int count;
   int selected;
 };
 
-const char *const MAIN_ITEMS[] = {"Browse files", "Options", "Shutdown"};
-const char *const OPTIONS_ITEMS[] = {"Reverse screen", "Brightness", "Language", "Theme"};
-enum { MAIN_BROWSE, MAIN_OPTIONS, MAIN_SHUTDOWN };  // same order as MAIN_ITEMS
-enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME };  // same order as OPTIONS_ITEMS
-
-Menu mainMenu = {"Main menu", MAIN_ITEMS, sizeof(MAIN_ITEMS) / sizeof(MAIN_ITEMS[0]), 0};
-Menu optionsMenu = {"Options", OPTIONS_ITEMS, sizeof(OPTIONS_ITEMS) / sizeof(OPTIONS_ITEMS[0]), 0};
+Menu mainMenu = {MAIN_COUNT, 0};
+Menu optionsMenu = {OPTIONS_COUNT, 0};
 Menu *menu = &mainMenu;  // the one on screen
 
 // The items share the space between ITEMS_TOP and ITEMS_BOTTOM
@@ -150,26 +172,39 @@ void initScreen() {
 
 // ---------- Menus ----------
 
+// Draws a text centered horizontally
+void drawCentered(int y, const char *text) {
+  u8g2_DrawUTF8(&canvas, (WIDTH - u8g2_GetUTF8Width(&canvas, text)) / 2, y, text);
+}
+
 void drawMenu() {
+  const Language &lang = LANGUAGES[language];
+  bool inOptions = menu == &optionsMenu;
+  const char *const *items = inOptions ? lang.optionsItems : lang.mainItems;
+
   u8g2_ClearBuffer(&canvas);
   u8g2_SetDrawColor(&canvas, 1);
 
-  u8g2_SetFont(&canvas, u8g2_font_helvB18_tr);
-  u8g2_DrawStr(&canvas, (WIDTH - u8g2_GetStrWidth(&canvas, menu->title)) / 2, 28, menu->title);
+  // The "_tf" fonts have the accented letters
+  u8g2_SetFont(&canvas, u8g2_font_helvB18_tf);
+  drawCentered(28, inOptions ? lang.optionsTitle : lang.mainTitle);
   u8g2_DrawHLine(&canvas, ITEM_MARGIN, 38, WIDTH - 2 * ITEM_MARGIN);
 
-  u8g2_SetFont(&canvas, u8g2_font_helvB14_tr);
+  u8g2_SetFont(&canvas, u8g2_font_helvB14_tf);
   int width = WIDTH - 2 * ITEM_MARGIN;
   int height = (ITEMS_BOTTOM - ITEMS_TOP - (menu->count - 1) * ITEM_GAP) / menu->count;
   for (int i = 0; i < menu->count; i++) {
-    char text[32];
-    if (menu == &optionsMenu && i == OPTIONS_REVERSE) {
-      snprintf(text, sizeof(text), "%s: %s", menu->items[i], screenReversed ? "True" : "False");
-    } else if (menu == &optionsMenu && i == OPTIONS_BRIGHTNESS) {
-      snprintf(text, sizeof(text), "%s: %d%%", menu->items[i], BRIGHTNESS_LEVELS[brightnessLevel]);
-    } else {
-      snprintf(text, sizeof(text), "%s", menu->items[i]);
+    char value[16] = "";  // current value of the option
+    if (inOptions && i == OPTIONS_REVERSE) {
+      snprintf(value, sizeof(value), "%s", screenReversed ? lang.trueText : lang.falseText);
+    } else if (inOptions && i == OPTIONS_BRIGHTNESS) {
+      snprintf(value, sizeof(value), "%d%%", BRIGHTNESS_LEVELS[brightnessLevel]);
+    } else if (inOptions && i == OPTIONS_LANGUAGE) {
+      snprintf(value, sizeof(value), "%s", lang.code);
     }
+    char text[48];
+    snprintf(text, sizeof(text), "%s%s%s", items[i], value[0] ? lang.separator : "", value);
+
     int top = ITEMS_TOP + i * (height + ITEM_GAP);
     if (i == menu->selected) {
       u8g2_DrawRBox(&canvas, ITEM_MARGIN, top, width, height, 6);
@@ -177,7 +212,7 @@ void drawMenu() {
     } else {
       u8g2_DrawRFrame(&canvas, ITEM_MARGIN, top, width, height, 6);
     }
-    u8g2_DrawStr(&canvas, (WIDTH - u8g2_GetStrWidth(&canvas, text)) / 2, top + (height + ITEM_TEXT_HEIGHT) / 2, text);
+    drawCentered(top + (height + ITEM_TEXT_HEIGHT) / 2, text);
     u8g2_SetDrawColor(&canvas, 1);
   }
 
@@ -247,6 +282,9 @@ void onDoubleClick() {
   } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_BRIGHTNESS) {
     brightnessLevel = (brightnessLevel + 1) % BRIGHTNESS_COUNT;  // back to the minimum after the maximum
     applyBrightness();
+    drawMenu();
+  } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_LANGUAGE) {
+    language = (language + 1) % LANGUAGE_COUNT;
     drawMenu();
   }
   // TODO: the other items do nothing for now
