@@ -10,15 +10,7 @@
 #include "esp_heap_caps.h"
 #include "esp_jpeg_common.h"
 #include "esp_jpeg_dec.h"
-
-// Why something failed. The explanations are in LANGUAGES, in the same order.
-enum Reason {
-  REASON_READ, REASON_NOT_JPEG, REASON_PROGRESSIVE, REASON_LAYOUT, REASON_CMYK,
-  REASON_DAMAGED, REASON_MEMORY, REASON_VIDEO_SIZE, REASON_NO_FRAME, REASON_OTHER, REASON_COUNT,
-  REASON_NONE = REASON_COUNT  // it worked
-};
-
-inline String errorDetails;  // technical details about the last error
+#include "reason.h"
 
 // What the header of a JPEG says
 struct JpegInfo {

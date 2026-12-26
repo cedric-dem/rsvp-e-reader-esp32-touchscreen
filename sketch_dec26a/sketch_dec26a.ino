@@ -8,7 +8,9 @@
 //
 // Videos: .mjpeg or .mjpg files, 320x172 at most, no sound
 // Images: .jpg or .jpeg files, 2 clicks = back to the folder
+// Books : .txt or .epub files, shown one word at a time, 3 clicks = back to the folder
 
+#include <Preferences.h>
 #include <SD_MMC.h>
 #include <U8g2lib.h>
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
+#include "book_reader.h"
 #include "image_decoder.h"
 
 // Screen pins
@@ -47,6 +50,9 @@ const size_t VIDEO_BUFFER_SIZE = 512 * 1024;  // in PSRAM; largest frame accepte
 const size_t VIDEO_CHUNK_SIZE = 16 * 1024;    // read from the SD card at once
 struct FrameReader;  // defined below; the Arduino IDE needs its name before the first function
 
+// Books
+const uint32_t WORD_MS = 1000;  // how long each word is shown
+
 // Themes
 struct Theme {
   uint32_t base;     // background + text of the selected item
@@ -73,7 +79,7 @@ enum { MAIN_BROWSE, MAIN_GAMES, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
 enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
 
 // Games, in the order of the screen. Their names are the same in all languages.
-const char *const GAMES[] = {"Tetris", "Pacman", "Snake", "Flappy Bird", "Frogger", "Space Invader", "Break-brick", "Pong", "2048"};
+const char *const GAMES[] = {"2048", "Break-brick", "Flappy Bird", "Frogger", "Pacman", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
 
 // Texts
@@ -104,10 +110,13 @@ const Language LANGUAGES[] = {
     "Color layout not supported. Save it again as JPEG 4:2:0.",
     "CMYK colors (for printing): not supported. Convert it to RGB.",
     "The file is damaged or incomplete. Copy it to the card again.",
-    "Not enough memory: the image is too large. Reduce its size.",
+    "Not enough memory: the file is too large. Reduce its size.",
     "The video is larger than 320x172. Convert it to a smaller size.",
     "No image was found in this video. Is it really an MJPEG file?",
-    "The decoder cannot handle this file."}},
+    "The decoder cannot handle this file.",
+    "This is not an EPUB file, despite its name, or it is incomplete.",
+    "This book is protected (DRM), so it cannot be read here.",
+    "No text was found in this file."}},
   {"FR", " : ", "Vrai", "Faux",
    "Menu principal", {"Parcourir les fichiers", "Jeux", "Options", "Éteindre"},
    "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"},
@@ -120,10 +129,13 @@ const Language LANGUAGES[] = {
     "Format de couleurs non géré. Réenregistrez l'image en JPEG 4:2:0.",
     "Couleurs CMJN (impression) : non gérées. Convertissez l'image en RVB.",
     "Fichier abîmé ou incomplet. Copiez-le de nouveau sur la carte.",
-    "Mémoire insuffisante : image trop grande. Réduisez sa taille.",
+    "Mémoire insuffisante : fichier trop volumineux. Réduisez sa taille.",
     "La vidéo dépasse 320x172. Convertissez-la dans une taille plus petite.",
     "Aucune image trouvée dans cette vidéo. Est-ce bien un fichier MJPEG ?",
-    "Le décodeur ne peut pas lire ce fichier."}},
+    "Le décodeur ne peut pas lire ce fichier.",
+    "Ce n'est pas un fichier EPUB, malgré son nom, ou il est incomplet.",
+    "Ce livre est protégé (DRM) : impossible de le lire ici.",
+    "Aucun texte trouvé dans ce fichier."}},
   {"ES", ": ", "Verdadero", "Falso",
    "Menú principal", {"Explorar archivos", "Juegos", "Opciones", "Apagar"},
    "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"},
@@ -136,10 +148,13 @@ const Language LANGUAGES[] = {
     "Formato de color no compatible. Guarde la imagen como JPEG 4:2:0.",
     "Colores CMYK (impresión): no compatibles. Convierta la imagen a RGB.",
     "Archivo dañado o incompleto. Cópielo de nuevo en la tarjeta.",
-    "Memoria insuficiente: imagen demasiado grande. Reduzca su tamaño.",
+    "Memoria insuficiente: archivo demasiado grande. Reduzca su tamaño.",
     "El vídeo supera 320x172. Conviértalo a un tamaño menor.",
     "No hay ninguna imagen en este vídeo. ¿Es realmente un archivo MJPEG?",
-    "El decodificador no puede leer este archivo."}},
+    "El decodificador no puede leer este archivo.",
+    "No es un archivo EPUB, a pesar de su nombre, o está incompleto.",
+    "Este libro está protegido (DRM): no se puede leer aquí.",
+    "No hay ningún texto en este archivo."}},
 };
 const int LANGUAGE_COUNT = sizeof(LANGUAGES) / sizeof(LANGUAGES[0]);
 int language = 0;  // position in LANGUAGES
@@ -189,6 +204,44 @@ uint16_t *pixels;  // what is sent to the screen
 uint8_t canvasBuffer[WIDTH * ((HEIGHT + 7) / 8)];  // what U8g2 draws, 1 bit per pixel
 u8g2_t canvas;
 QueueHandle_t clickQueue;  // finished series of clicks, filled by clickTask()
+
+// ---------- Settings ----------
+
+// The settings are kept in the flash memory of the ESP32, so they survive a power cut and need no SD card.
+// Lists are saved as positions: add new themes, languages or brightness levels at the end.
+Preferences preferences;
+const char *const SETTINGS_NAME = "settings";
+
+// Returns a saved position, or the current one if there is none or if it is not valid anymore
+int loadPosition(const char *key, int current, int count) {
+  int position = preferences.getInt(key, current);
+  return position >= 0 && position < count ? position : current;
+}
+
+void loadSettings() {
+  if (!preferences.begin(SETTINGS_NAME, false)) {
+    Serial.println("Cannot load the settings");
+    return;
+  }
+  screenReversed = preferences.getBool("reversed", screenReversed);
+  brightnessLevel = loadPosition("brightness", brightnessLevel, BRIGHTNESS_COUNT);
+  language = loadPosition("language", language, LANGUAGE_COUNT);
+  theme = loadPosition("theme", theme, THEME_COUNT);
+  preferences.end();
+}
+
+// Values that did not change are not written again to the flash memory
+void saveSettings() {
+  bool saved = preferences.begin(SETTINGS_NAME, false);
+  if (saved) {
+    saved &= preferences.putBool("reversed", screenReversed) > 0;
+    saved &= preferences.putInt("brightness", brightnessLevel) > 0;
+    saved &= preferences.putInt("language", language) > 0;
+    saved &= preferences.putInt("theme", theme) > 0;
+    preferences.end();
+  }
+  if (!saved) Serial.println("Cannot save the settings");
+}
 
 // ---------- Screen ----------
 
@@ -601,6 +654,90 @@ void showImage(const String &path) {
   while (nextClicks(1000) < 2) {}
 }
 
+// ---------- Books ----------
+
+bool isEpub(String name) {
+  name.toLowerCase();
+  return name.endsWith(".epub");
+}
+
+bool isBook(String name) {
+  name.toLowerCase();
+  return name.endsWith(".txt") || isEpub(name);
+}
+
+// Replaces the characters that the current font doesn't have with "?"
+String showableText(const std::string &text) {
+  std::string result;
+  const uint8_t *in = (const uint8_t *)text.data(), *end = in + text.size();
+  while (in < end) {
+    uint32_t c = 0;
+    size_t length = readUtf8(in, end, &c);
+    if (length == 0) break;  // a very long word that was cut
+    if (c <= 0xFFFF && u8g2_IsGlyph(&canvas, c)) result.append((const char *)in, length);
+    else result += '?';
+    in += length;
+  }
+  return result.c_str();
+}
+
+// Shows a word in the middle of the screen, with the largest font that fits
+void drawWord(const std::string &text) {
+  // The "_te" fonts have more accented letters than the "_tf" ones
+  static const uint8_t *const FONTS[] = {u8g2_font_helvB24_te, u8g2_font_helvB18_te, u8g2_font_helvB14_te};
+  const int maxWidth = WIDTH - 2 * ITEM_MARGIN;
+  const Theme &colors = THEMES[theme];
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  String shown;
+  for (const uint8_t *font : FONTS) {
+    u8g2_SetFont(&canvas, font);
+    shown = showableText(text);
+    if (u8g2_GetUTF8Width(&canvas, shown.c_str()) <= maxWidth) break;
+  }
+  // Same baseline for all the words, whatever their letters
+  drawCentered(HEIGHT / 2 + 12, fitText(shown, maxWidth).c_str());
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Shows a book word by word, until its end or 3 clicks
+void readBook(const String &path) {
+  drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].loading, "");
+
+  File file = SD_MMC.open(path);
+  if (!file) {
+    errorDetails = "Cannot open the file";
+    showError(path, REASON_READ);
+    return;
+  }
+
+  Book book;
+  Reason reason = book.open(file, isEpub(path));
+  if (reason == REASON_NONE) {
+    std::string current, next;
+    bool found = book.nextWord(current);
+    if (!found && book.error == REASON_NONE) {
+      errorDetails = String("File of ") + file.size() + " bytes";
+      reason = REASON_NO_TEXT;
+    }
+    while (found) {
+      drawWord(current);
+      uint32_t start = millis();
+      found = book.nextWord(next);  // during the display, as a new chapter takes some time to load
+      while (true) {
+        uint32_t elapsed = millis() - start;
+        if (nextClicks(elapsed < WORD_MS ? WORD_MS - elapsed : 0) == 3) return;
+        if (millis() - start >= WORD_MS) break;
+      }
+      current.swap(next);
+    }
+    if (book.error != REASON_NONE) reason = book.error;
+  }
+  if (reason != REASON_NONE) showError(path, reason);
+}
+
 // ---------- SD card ----------
 
 // Mounts the card again each time, so that it can be changed while the reader is on
@@ -648,6 +785,9 @@ void openSelectedEntry() {
     drawMenu();
   } else if (isImage(entry.name)) {
     showImage(path);
+    drawMenu();
+  } else if (isBook(entry.name)) {
+    readBook(path);
     drawMenu();
   }
   // TODO: the other files do nothing for now
@@ -737,16 +877,20 @@ void onDoubleClick() {
     screenReversed = !screenReversed;
     applyRotation();
     drawMenu();
+    saveSettings();
   } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_BRIGHTNESS) {
     brightnessLevel = (brightnessLevel + 1) % BRIGHTNESS_COUNT;  // back to the minimum after the maximum
     applyBrightness();
     drawMenu();
+    saveSettings();
   } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_LANGUAGE) {
     language = (language + 1) % LANGUAGE_COUNT;
     drawMenu();
+    saveSettings();
   } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_THEME) {
     theme = (theme + 1) % THEME_COUNT;
     drawMenu();
+    saveSettings();
   }
   // TODO: Shutdown and the games do nothing for now
 }
@@ -768,6 +912,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(BUTTON, INPUT_PULLUP);
   if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0, SD_D1, SD_D2, SD_D3)) Serial.println("Wrong SD card pins");
+  loadSettings();
   initScreen();
   drawMenu();
   ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
