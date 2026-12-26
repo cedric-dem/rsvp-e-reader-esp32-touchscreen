@@ -6,6 +6,7 @@
 // BOOT button: 1 click = selection down, 2 clicks = open or apply the selected item, 3 clicks = back
 
 #include <U8g2lib.h>
+#include <algorithm>
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
@@ -28,9 +29,26 @@ const uint32_t CLICK_GAP_MS = 400;        // longest pause between two clicks of
 const uint32_t CLICK_SERIES_MS = 5000;    // longest duration of a whole series
 const int MAX_CLICKS = 3;
 
-// Colors (RGB565)
-const uint16_t COLOR_BACKGROUND = 0x0000;
-const uint16_t COLOR_TEXT = 0xFFFF;
+// Themes
+struct Theme {
+  uint32_t base;     // background + text of the selected item
+  uint32_t surface;  // background of the other items
+  uint32_t accent;   // regular text + background of the selected item
+};
+
+enum { THEME_DARK, THEME_LIGHT, THEME_MATRIX, THEME_PASTEL, THEME_SEPIA, THEME_RED, THEME_BLUE, THEME_AMBER, THEME_COUNT };
+
+const Theme THEMES[THEME_COUNT] = {
+  {0x0F0F0F, 0x2A2A2A, 0xFFFFFF},  // dark
+  {0xF2F2F2, 0xD9D9D9, 0x111111},  // light
+  {0x000000, 0x0A1F0A, 0x00FF41},  // matrix: green text on a black background
+  {0xFBF5F8, 0xE4D8F2, 0x5B3E70},  // pastel: blush-pink background, lavender items, deep plum text
+  {0xF5EBD7, 0xE4CFA6, 0x4A3221},  // sepia: aged paper and dark brown ink, easy on the eyes
+  {0x000000, 0x260707, 0xFF3B30},  // red: keeps night vision for reading in the dark
+  {0x000000, 0x08142B, 0x4DA3FF},  // blue: blue text on a black background
+  {0x0A0700, 0x2B1D00, 0xFFB000},  // amber: like an old phosphor terminal
+};
+int theme = THEME_DARK;
 
 // Menu items, in the order of the screen
 enum { MAIN_BROWSE, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
@@ -45,18 +63,22 @@ struct Language {
   const char *mainItems[MAIN_COUNT];
   const char *optionsTitle;
   const char *optionsItems[OPTIONS_COUNT];
+  const char *themeNames[THEME_COUNT];
 };
 
 const Language LANGUAGES[] = {
   {"EN", ": ", "True", "False",
    "Main menu", {"Browse files", "Options", "Shutdown"},
-   "Options", {"Reverse screen", "Brightness", "Language", "Theme"}},
+   "Options", {"Reverse screen", "Brightness", "Language", "Theme"},
+   {"Dark", "Light", "Matrix", "Pastel", "Sepia", "Red", "Blue", "Amber"}},
   {"FR", " : ", "Vrai", "Faux",
    "Menu principal", {"Parcourir les fichiers", "Options", "Éteindre"},
-   "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"}},
+   "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"},
+   {"Sombre", "Clair", "Matrix", "Pastel", "Sépia", "Rouge", "Bleu", "Ambre"}},
   {"ES", ": ", "Verdadero", "Falso",
    "Menú principal", {"Explorar archivos", "Opciones", "Apagar"},
-   "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"}},
+   "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"},
+   {"Oscuro", "Claro", "Matrix", "Pastel", "Sepia", "Rojo", "Azul", "Ámbar"}},
 };
 const int LANGUAGE_COUNT = sizeof(LANGUAGES) / sizeof(LANGUAGES[0]);
 int language = 0;  // position in LANGUAGES
@@ -98,6 +120,12 @@ u8g2_t canvas;
 void sendPixels() {
   ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels));
   ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panelIo, 0x00, nullptr, 0));
+}
+
+// 0xRRGGBB -> RGB565, with the high byte first as the screen expects
+uint16_t toScreenColor(uint32_t rgb) {
+  uint16_t color = ((rgb >> 8) & 0xF800) | ((rgb >> 5) & 0x07E0) | ((rgb >> 3) & 0x001F);
+  return __builtin_bswap16(color);
 }
 
 // Tells U8g2 the size of the screen; the pixels themselves are sent by sendPixels()
@@ -177,30 +205,55 @@ void drawCentered(int y, const char *text) {
   u8g2_DrawUTF8(&canvas, (WIDTH - u8g2_GetUTF8Width(&canvas, text)) / 2, y, text);
 }
 
+// Paints what U8g2 has drawn with a color (0xRRGGBB), then clears the canvas for the next layer
+void paintLayer(uint32_t rgb) {
+  uint16_t color = toScreenColor(rgb);
+  for (int y = 0; y < HEIGHT; y++) {
+    for (int x = 0; x < WIDTH; x++) {
+      if (canvasBuffer[(y / 8) * WIDTH + x] & (1 << (y % 8))) pixels[y * WIDTH + x] = color;
+    }
+  }
+  u8g2_ClearBuffer(&canvas);
+}
+
 void drawMenu() {
   const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
   bool inOptions = menu == &optionsMenu;
   const char *const *items = inOptions ? lang.optionsItems : lang.mainItems;
+  int width = WIDTH - 2 * ITEM_MARGIN;
+  int height = (ITEMS_BOTTOM - ITEMS_TOP - (menu->count - 1) * ITEM_GAP) / menu->count;
 
+  // Background
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
   u8g2_ClearBuffer(&canvas);
   u8g2_SetDrawColor(&canvas, 1);
 
-  // The "_tf" fonts have the accented letters
+  // Boxes of the items that are not selected
+  for (int i = 0; i < menu->count; i++) {
+    if (i != menu->selected) u8g2_DrawRBox(&canvas, ITEM_MARGIN, ITEMS_TOP + i * (height + ITEM_GAP), width, height, 6);
+  }
+  paintLayer(colors.surface);
+
+  // Title. The "_tf" fonts have the accented letters.
   u8g2_SetFont(&canvas, u8g2_font_helvB18_tf);
   drawCentered(28, inOptions ? lang.optionsTitle : lang.mainTitle);
-  u8g2_DrawHLine(&canvas, ITEM_MARGIN, 38, WIDTH - 2 * ITEM_MARGIN);
+  u8g2_DrawHLine(&canvas, ITEM_MARGIN, 38, width);
 
+  // Texts, and box of the selected item
   u8g2_SetFont(&canvas, u8g2_font_helvB14_tf);
-  int width = WIDTH - 2 * ITEM_MARGIN;
-  int height = (ITEMS_BOTTOM - ITEMS_TOP - (menu->count - 1) * ITEM_GAP) / menu->count;
   for (int i = 0; i < menu->count; i++) {
-    char value[16] = "";  // current value of the option
+    const char *value = "";  // current value of the option
+    char percentage[8];
     if (inOptions && i == OPTIONS_REVERSE) {
-      snprintf(value, sizeof(value), "%s", screenReversed ? lang.trueText : lang.falseText);
+      value = screenReversed ? lang.trueText : lang.falseText;
     } else if (inOptions && i == OPTIONS_BRIGHTNESS) {
-      snprintf(value, sizeof(value), "%d%%", BRIGHTNESS_LEVELS[brightnessLevel]);
+      snprintf(percentage, sizeof(percentage), "%d%%", BRIGHTNESS_LEVELS[brightnessLevel]);
+      value = percentage;
     } else if (inOptions && i == OPTIONS_LANGUAGE) {
-      snprintf(value, sizeof(value), "%s", lang.code);
+      value = lang.code;
+    } else if (inOptions && i == OPTIONS_THEME) {
+      value = lang.themeNames[theme];
     }
     char text[48];
     snprintf(text, sizeof(text), "%s%s%s", items[i], value[0] ? lang.separator : "", value);
@@ -208,23 +261,13 @@ void drawMenu() {
     int top = ITEMS_TOP + i * (height + ITEM_GAP);
     if (i == menu->selected) {
       u8g2_DrawRBox(&canvas, ITEM_MARGIN, top, width, height, 6);
-      u8g2_SetDrawColor(&canvas, 0);  // dark text on the filled box
-    } else {
-      u8g2_DrawRFrame(&canvas, ITEM_MARGIN, top, width, height, 6);
+      u8g2_SetDrawColor(&canvas, 0);  // the text is cut out of the box, which shows the background
     }
     drawCentered(top + (height + ITEM_TEXT_HEIGHT) / 2, text);
     u8g2_SetDrawColor(&canvas, 1);
   }
+  paintLayer(colors.accent);
 
-  // 1 bit per pixel -> colors. The screen expects the high byte first.
-  uint16_t on = __builtin_bswap16(COLOR_TEXT);
-  uint16_t off = __builtin_bswap16(COLOR_BACKGROUND);
-  for (int y = 0; y < HEIGHT; y++) {
-    for (int x = 0; x < WIDTH; x++) {
-      bool lit = canvasBuffer[(y / 8) * WIDTH + x] & (1 << (y % 8));
-      pixels[y * WIDTH + x] = lit ? on : off;
-    }
-  }
   sendPixels();
 }
 
@@ -286,8 +329,11 @@ void onDoubleClick() {
   } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_LANGUAGE) {
     language = (language + 1) % LANGUAGE_COUNT;
     drawMenu();
+  } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_THEME) {
+    theme = (theme + 1) % THEME_COUNT;
+    drawMenu();
   }
-  // TODO: the other items do nothing for now
+  // TODO: Browse files and Shutdown do nothing for now
 }
 
 // 3 clicks: back to the main menu
