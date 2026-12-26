@@ -163,7 +163,9 @@ void drawMenu() {
   int height = (ITEMS_BOTTOM - ITEMS_TOP - (menu->count - 1) * ITEM_GAP) / menu->count;
   for (int i = 0; i < menu->count; i++) {
     char text[32];
-    if (menu == &optionsMenu && i == OPTIONS_BRIGHTNESS) {
+    if (menu == &optionsMenu && i == OPTIONS_REVERSE) {
+      snprintf(text, sizeof(text), "%s: %s", menu->items[i], screenReversed ? "True" : "False");
+    } else if (menu == &optionsMenu && i == OPTIONS_BRIGHTNESS) {
       snprintf(text, sizeof(text), "%s: %d%%", menu->items[i], BRIGHTNESS_LEVELS[brightnessLevel]);
     } else {
       snprintf(text, sizeof(text), "%s", menu->items[i]);
