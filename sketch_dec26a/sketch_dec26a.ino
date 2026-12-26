@@ -7,6 +7,7 @@
 // While a video plays: 1 click = pause / resume, 3 clicks = back to the folder
 //
 // Videos: .mjpeg or .mjpg files, 320x172 at most, no sound
+// Images: .jpg or .jpeg files, 2 clicks = back to the folder
 
 #include <SD_MMC.h>
 #include <U8g2lib.h>
@@ -19,6 +20,7 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
+#include "image_decoder.h"
 
 // Screen pins
 const int LCD_MOSI = 45, LCD_SCLK = 40, LCD_CS = 42, LCD_DC = 41, LCD_RES = 39;
@@ -82,6 +84,7 @@ struct Language {
   const char *themeNames[THEME_COUNT];
   const char *noCard, *emptyFolder;
   const char *badVideo, *largeVideo;
+  const char *loading, *badImage, *largeImage;
 };
 
 const Language LANGUAGES[] = {
@@ -90,19 +93,22 @@ const Language LANGUAGES[] = {
    "Options", {"Reverse screen", "Brightness", "Language", "Theme"},
    {"Dark", "Light", "Matrix", "Pastel", "Sepia", "Red", "Blue", "Amber"},
    "No readable SD card", "Empty folder",
-   "Cannot play this video", "Larger than 320x172"},
+   "Cannot play this video", "Larger than 320x172",
+   "Loading...", "Cannot display this image", "Image too large"},
   {"FR", " : ", "Vrai", "Faux",
    "Menu principal", {"Parcourir les fichiers", "Options", "Éteindre"},
    "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"},
    {"Sombre", "Clair", "Matrix", "Pastel", "Sépia", "Rouge", "Bleu", "Ambre"},
    "Carte SD illisible ou absente", "Dossier vide",
-   "Vidéo illisible", "Plus grande que 320x172"},
+   "Vidéo illisible", "Plus grande que 320x172",
+   "Chargement...", "Image illisible", "Image trop grande"},
   {"ES", ": ", "Verdadero", "Falso",
    "Menú principal", {"Explorar archivos", "Opciones", "Apagar"},
    "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"},
    {"Oscuro", "Claro", "Matrix", "Pastel", "Sepia", "Rojo", "Azul", "Ámbar"},
    "Tarjeta SD ausente o ilegible", "Carpeta vacía",
-   "Vídeo ilegible", "Mayor que 320x172"},
+   "Vídeo ilegible", "Mayor que 320x172",
+   "Cargando...", "Imagen ilegible", "Imagen demasiado grande"},
 };
 const int LANGUAGE_COUNT = sizeof(LANGUAGES) / sizeof(LANGUAGES[0]);
 int language = 0;  // position in LANGUAGES
@@ -363,8 +369,8 @@ bool isVideo(String name) {
   return name.endsWith(".mjpeg") || name.endsWith(".mjpg");
 }
 
-// Shows a message under a title for 5 seconds, or until a click
-void showMessage(const String &title, const char *message) {
+// Shows a message under a title
+void drawMessage(const String &title, const char *message) {
   const Theme &colors = THEMES[theme];
   std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
   u8g2_ClearBuffer(&canvas);
@@ -376,6 +382,11 @@ void showMessage(const String &title, const char *message) {
   drawCentered((ITEMS_TOP + ITEMS_BOTTOM + ITEM_TEXT_HEIGHT) / 2, message);
   paintLayer(colors.accent);
   sendPixels();
+}
+
+// Same, for 5 seconds or until a click
+void showMessage(const String &title, const char *message) {
+  drawMessage(title, message);
   nextClicks(5000);
 }
 
@@ -494,6 +505,30 @@ void playVideo(const String &path) {
   if (error) showMessage(path.substring(path.lastIndexOf('/') + 1), error);
 }
 
+// ---------- Images ----------
+
+bool isImage(String name) {
+  name.toLowerCase();
+  return name.endsWith(".jpg") || name.endsWith(".jpeg");
+}
+
+// Shows an image until 2 clicks (or 3, which go back everywhere else)
+void showImage(const String &path) {
+  const Language &lang = LANGUAGES[language];
+  String name = path.substring(path.lastIndexOf('/') + 1);
+  drawMessage(name, lang.loading);
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, 0);  // black around the image
+  File file = SD_MMC.open(path);
+  ImageResult result = decodeImage(file, pixels, WIDTH, HEIGHT);
+  if (result != IMAGE_OK) {
+    showMessage(name, result == IMAGE_TOO_LARGE ? lang.largeImage : lang.badImage);
+    return;
+  }
+  sendPixels();
+  while (nextClicks(1000) < 2) {}
+}
+
 // ---------- SD card ----------
 
 // Mounts the card again each time, so that it can be changed while the reader is on
@@ -538,6 +573,9 @@ void openSelectedEntry() {
     openFolder(path, "");
   } else if (isVideo(entry.name)) {
     playVideo(path);
+    drawMenu();
+  } else if (isImage(entry.name)) {
+    showImage(path);
     drawMenu();
   }
   // TODO: the other files do nothing for now
