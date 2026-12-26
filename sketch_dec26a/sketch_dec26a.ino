@@ -5,8 +5,10 @@
 //
 // BOOT button: 1 click = selection down, 2 clicks = open or apply the selected item, 3 clicks = back
 
+#include <SD_MMC.h>
 #include <U8g2lib.h>
 #include <algorithm>
+#include <vector>
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
@@ -16,6 +18,9 @@
 // Screen pins
 const int LCD_MOSI = 45, LCD_SCLK = 40, LCD_CS = 42, LCD_DC = 41, LCD_RES = 39;
 const int LCD_BL = 46;  // 46 on the 1.47B, but 48 on the 1.47 without "B"
+
+// SD card pins (FAT32 card)
+const int SD_CLK = 14, SD_CMD = 15, SD_D0 = 16, SD_D1 = 18, SD_D2 = 17, SD_D3 = 21;
 
 const int BUTTON = 0;  // BOOT
 
@@ -64,21 +69,25 @@ struct Language {
   const char *optionsTitle;
   const char *optionsItems[OPTIONS_COUNT];
   const char *themeNames[THEME_COUNT];
+  const char *noCard, *emptyFolder;
 };
 
 const Language LANGUAGES[] = {
   {"EN", ": ", "True", "False",
    "Main menu", {"Browse files", "Options", "Shutdown"},
    "Options", {"Reverse screen", "Brightness", "Language", "Theme"},
-   {"Dark", "Light", "Matrix", "Pastel", "Sepia", "Red", "Blue", "Amber"}},
+   {"Dark", "Light", "Matrix", "Pastel", "Sepia", "Red", "Blue", "Amber"},
+   "No readable SD card", "Empty folder"},
   {"FR", " : ", "Vrai", "Faux",
    "Menu principal", {"Parcourir les fichiers", "Options", "Éteindre"},
    "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"},
-   {"Sombre", "Clair", "Matrix", "Pastel", "Sépia", "Rouge", "Bleu", "Ambre"}},
+   {"Sombre", "Clair", "Matrix", "Pastel", "Sépia", "Rouge", "Bleu", "Ambre"},
+   "Carte SD illisible ou absente", "Dossier vide"},
   {"ES", ": ", "Verdadero", "Falso",
    "Menú principal", {"Explorar archivos", "Opciones", "Apagar"},
    "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"},
-   {"Oscuro", "Claro", "Matrix", "Pastel", "Sepia", "Rojo", "Azul", "Ámbar"}},
+   {"Oscuro", "Claro", "Matrix", "Pastel", "Sepia", "Rojo", "Azul", "Ámbar"},
+   "Tarjeta SD ausente o ilegible", "Carpeta vacía"},
 };
 const int LANGUAGE_COUNT = sizeof(LANGUAGES) / sizeof(LANGUAGES[0]);
 int language = 0;  // position in LANGUAGES
@@ -87,11 +96,24 @@ int language = 0;  // position in LANGUAGES
 struct Menu {
   int count;
   int selected;
+  int first;  // first item on screen, when they don't all fit
 };
 
-Menu mainMenu = {MAIN_COUNT, 0};
-Menu optionsMenu = {OPTIONS_COUNT, 0};
+Menu mainMenu = {MAIN_COUNT, 0, 0};
+Menu optionsMenu = {OPTIONS_COUNT, 0, 0};
+Menu browseMenu = {0, 0, 0};
 Menu *menu = &mainMenu;  // the one on screen
+const int BROWSE_ROWS = 4;  // items on screen at the same time
+
+// Content of the folder shown by the browse menu
+struct Entry {
+  String name;
+  bool isFolder;
+};
+
+std::vector<Entry> entries;
+String currentFolder = "/";
+bool folderReadable = false;
 
 // The items share the space between ITEMS_TOP and ITEMS_BOTTOM
 const int ITEMS_TOP = 48, ITEMS_BOTTOM = 166, ITEM_GAP = 5, ITEM_MARGIN = 12;
@@ -216,13 +238,59 @@ void paintLayer(uint32_t rgb) {
   u8g2_ClearBuffer(&canvas);
 }
 
+// Shortens a text with "..." until it fits, using the current font
+String fitText(String text, int maxWidth) {
+  const unsigned int MAX_BYTES = 80;  // never fits on the screen beyond that
+  if (text.length() <= MAX_BYTES && u8g2_GetUTF8Width(&canvas, text.c_str()) <= maxWidth) return text;
+  while (text.length() > 0) {
+    // Removes the last character, which can be several bytes long in UTF-8
+    unsigned int end = text.length() - 1;
+    while (end > 0 && ((uint8_t)text[end] & 0xC0) == 0x80) end--;
+    text.remove(end);
+    if (text.length() <= MAX_BYTES && u8g2_GetUTF8Width(&canvas, (text + "...").c_str()) <= maxWidth) break;
+  }
+  return text + "...";
+}
+
+String menuTitle() {
+  const Language &lang = LANGUAGES[language];
+  if (menu == &mainMenu) return lang.mainTitle;
+  if (menu == &optionsMenu) return lang.optionsTitle;
+  if (currentFolder == "/") return lang.mainItems[MAIN_BROWSE];
+  return currentFolder.substring(currentFolder.lastIndexOf('/') + 1);
+}
+
+String itemText(int item, int maxWidth) {
+  const Language &lang = LANGUAGES[language];
+  if (menu == &mainMenu) return lang.mainItems[item];
+
+  if (menu == &browseMenu) {
+    const Entry &entry = entries[item];
+    if (!entry.isFolder) return fitText(entry.name, maxWidth);
+    return fitText(entry.name, maxWidth - u8g2_GetUTF8Width(&canvas, "/")) + "/";
+  }
+
+  String text = String(lang.optionsItems[item]) + lang.separator;
+  switch (item) {
+    case OPTIONS_REVERSE: return text + (screenReversed ? lang.trueText : lang.falseText);
+    case OPTIONS_BRIGHTNESS: return text + BRIGHTNESS_LEVELS[brightnessLevel] + "%";
+    case OPTIONS_LANGUAGE: return text + lang.code;
+    default: return text + lang.themeNames[theme];
+  }
+}
+
 void drawMenu() {
   const Language &lang = LANGUAGES[language];
   const Theme &colors = THEMES[theme];
-  bool inOptions = menu == &optionsMenu;
-  const char *const *items = inOptions ? lang.optionsItems : lang.mainItems;
+  bool browsing = menu == &browseMenu;
   int width = WIDTH - 2 * ITEM_MARGIN;
-  int height = (ITEMS_BOTTOM - ITEMS_TOP - (menu->count - 1) * ITEM_GAP) / menu->count;
+  int rows = browsing ? BROWSE_ROWS : menu->count;
+  int height = (ITEMS_BOTTOM - ITEMS_TOP - (rows - 1) * ITEM_GAP) / rows;
+
+  // Scrolls just enough to keep the selected item on screen
+  if (menu->selected < menu->first) menu->first = menu->selected;
+  if (menu->selected >= menu->first + rows) menu->first = menu->selected - rows + 1;
+  int last = min(menu->first + rows, menu->count);  // excluded
 
   // Background
   std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
@@ -230,45 +298,91 @@ void drawMenu() {
   u8g2_SetDrawColor(&canvas, 1);
 
   // Boxes of the items that are not selected
-  for (int i = 0; i < menu->count; i++) {
-    if (i != menu->selected) u8g2_DrawRBox(&canvas, ITEM_MARGIN, ITEMS_TOP + i * (height + ITEM_GAP), width, height, 6);
+  for (int i = menu->first; i < last; i++) {
+    int top = ITEMS_TOP + (i - menu->first) * (height + ITEM_GAP);
+    if (i != menu->selected) u8g2_DrawRBox(&canvas, ITEM_MARGIN, top, width, height, 6);
   }
   paintLayer(colors.surface);
 
-  // Title. The "_tf" fonts have the accented letters.
+  // Position in the folder, such as "3/12". The "_tf" fonts have the accented letters.
+  int titleWidth = width;
+  u8g2_SetFont(&canvas, u8g2_font_helvB14_tf);
+  if (browsing && menu->count > 0) {
+    String position = String(menu->selected + 1) + "/" + menu->count;
+    int positionWidth = u8g2_GetUTF8Width(&canvas, position.c_str());
+    u8g2_DrawUTF8(&canvas, WIDTH - ITEM_MARGIN - positionWidth, 28, position.c_str());
+    titleWidth -= 2 * (positionWidth + 8);  // on both sides, as the title is centered
+  }
+
   u8g2_SetFont(&canvas, u8g2_font_helvB18_tf);
-  drawCentered(28, inOptions ? lang.optionsTitle : lang.mainTitle);
+  drawCentered(28, fitText(menuTitle(), titleWidth).c_str());
   u8g2_DrawHLine(&canvas, ITEM_MARGIN, 38, width);
 
   // Texts, and box of the selected item
   u8g2_SetFont(&canvas, u8g2_font_helvB14_tf);
-  for (int i = 0; i < menu->count; i++) {
-    const char *value = "";  // current value of the option
-    char percentage[8];
-    if (inOptions && i == OPTIONS_REVERSE) {
-      value = screenReversed ? lang.trueText : lang.falseText;
-    } else if (inOptions && i == OPTIONS_BRIGHTNESS) {
-      snprintf(percentage, sizeof(percentage), "%d%%", BRIGHTNESS_LEVELS[brightnessLevel]);
-      value = percentage;
-    } else if (inOptions && i == OPTIONS_LANGUAGE) {
-      value = lang.code;
-    } else if (inOptions && i == OPTIONS_THEME) {
-      value = lang.themeNames[theme];
-    }
-    char text[48];
-    snprintf(text, sizeof(text), "%s%s%s", items[i], value[0] ? lang.separator : "", value);
-
-    int top = ITEMS_TOP + i * (height + ITEM_GAP);
+  if (menu->count == 0) drawCentered((ITEMS_TOP + ITEMS_BOTTOM + ITEM_TEXT_HEIGHT) / 2, folderReadable ? lang.emptyFolder : lang.noCard);
+  for (int i = menu->first; i < last; i++) {
+    int top = ITEMS_TOP + (i - menu->first) * (height + ITEM_GAP);
     if (i == menu->selected) {
       u8g2_DrawRBox(&canvas, ITEM_MARGIN, top, width, height, 6);
       u8g2_SetDrawColor(&canvas, 0);  // the text is cut out of the box, which shows the background
     }
-    drawCentered(top + (height + ITEM_TEXT_HEIGHT) / 2, text);
+    drawCentered(top + (height + ITEM_TEXT_HEIGHT) / 2, itemText(i, width - 16).c_str());
     u8g2_SetDrawColor(&canvas, 1);
   }
   paintLayer(colors.accent);
 
   sendPixels();
+}
+
+// ---------- SD card ----------
+
+// Mounts the card again each time, so that it can be changed while the reader is on
+void mountCard() {
+  SD_MMC.end();
+  if (!SD_MMC.begin("/sdcard")) Serial.println("Cannot read the SD card");
+}
+
+// Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
+// The entry called "selectedName" is selected if there is one, otherwise the first entry.
+void openFolder(const String &path, const String &selectedName) {
+  entries.clear();
+  currentFolder = path;
+  File folder = SD_MMC.open(path);
+  folderReadable = folder && folder.isDirectory();
+  if (folderReadable) {
+    bool isFolder = false;
+    for (String file = folder.getNextFileName(&isFolder); file.length() > 0; file = folder.getNextFileName(&isFolder)) {
+      String name = file.substring(file.lastIndexOf('/') + 1);
+      if (name.startsWith(".") || name == "System Volume Information") continue;  // hidden files
+      entries.push_back({name, isFolder});
+    }
+  }
+  std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+    if (a.isFolder != b.isFolder) return a.isFolder;
+    return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+  });
+
+  browseMenu = {(int)entries.size(), 0, 0};
+  for (int i = 0; i < browseMenu.count; i++) {
+    if (entries[i].name == selectedName) browseMenu.selected = i;
+  }
+  menu = &browseMenu;
+  drawMenu();
+}
+
+void openSelectedEntry() {
+  if (browseMenu.count == 0) return;
+  Entry entry = entries[browseMenu.selected];  // a copy, as openFolder() empties the list
+  if (entry.isFolder) openFolder(currentFolder + (currentFolder == "/" ? "" : "/") + entry.name, "");
+  // TODO: files do nothing for now
+}
+
+// Opens the folder that contains the current one, which gets selected
+void openParentFolder() {
+  int slash = currentFolder.lastIndexOf('/');
+  String name = currentFolder.substring(slash + 1);
+  openFolder(slash == 0 ? String("/") : currentFolder.substring(0, slash), name);
 }
 
 // ---------- Button ----------
@@ -308,13 +422,19 @@ int readClicks(bool rawDown, uint32_t now) {
 
 // 1 click: selection down, back to the first item after the last one
 void onSingleClick() {
+  if (menu->count == 0) return;  // empty folder
   menu->selected = (menu->selected + 1) % menu->count;
   drawMenu();
 }
 
 // 2 clicks: open or apply the selected item
 void onDoubleClick() {
-  if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
+  if (menu == &mainMenu && mainMenu.selected == MAIN_BROWSE) {
+    mountCard();
+    openFolder("/", "");
+  } else if (menu == &browseMenu) {
+    openSelectedEntry();
+  } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
     menu = &optionsMenu;
     drawMenu();
@@ -333,12 +453,16 @@ void onDoubleClick() {
     theme = (theme + 1) % THEME_COUNT;
     drawMenu();
   }
-  // TODO: Browse files and Shutdown do nothing for now
+  // TODO: Shutdown does nothing for now
 }
 
-// 3 clicks: back to the main menu
+// 3 clicks: back to the parent folder, or to the main menu
 void onTripleClick() {
   if (menu == &mainMenu) return;
+  if (menu == &browseMenu && folderReadable && currentFolder != "/") {
+    openParentFolder();
+    return;
+  }
   menu = &mainMenu;
   drawMenu();
 }
@@ -348,6 +472,7 @@ void onTripleClick() {
 void setup() {
   Serial.begin(115200);
   pinMode(BUTTON, INPUT_PULLUP);
+  if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0, SD_D1, SD_D2, SD_D3)) Serial.println("Wrong SD card pins");
   initScreen();
   drawMenu();
   ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
