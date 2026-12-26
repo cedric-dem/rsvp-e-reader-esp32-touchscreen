@@ -4,6 +4,9 @@
 // Library          : U8g2 (only used for its fonts and drawing functions)
 //
 // BOOT button: 1 click = selection down, 2 clicks = open or apply the selected item, 3 clicks = back
+// While a video plays: 1 click = pause / resume, 3 clicks = back to the folder
+//
+// Videos: .mjpeg or .mjpg files, 320x172 at most, no sound
 
 #include <SD_MMC.h>
 #include <U8g2lib.h>
@@ -11,6 +14,8 @@
 #include <vector>
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
+#include "esp_jpeg_common.h"
+#include "esp_jpeg_dec.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
@@ -33,6 +38,12 @@ const uint32_t DEBOUNCE_MS = 25;
 const uint32_t CLICK_GAP_MS = 400;        // longest pause between two clicks of the same series
 const uint32_t CLICK_SERIES_MS = 5000;    // longest duration of a whole series
 const int MAX_CLICKS = 3;
+
+// Videos
+const int VIDEO_FPS = 20;  // must match the fps= value given to ffmpeg, as .mjpeg files don't contain it
+const size_t VIDEO_BUFFER_SIZE = 512 * 1024;  // in PSRAM; largest frame accepted
+const size_t VIDEO_CHUNK_SIZE = 16 * 1024;    // read from the SD card at once
+struct FrameReader;  // defined below; the Arduino IDE needs its name before the first function
 
 // Themes
 struct Theme {
@@ -70,6 +81,7 @@ struct Language {
   const char *optionsItems[OPTIONS_COUNT];
   const char *themeNames[THEME_COUNT];
   const char *noCard, *emptyFolder;
+  const char *badVideo, *largeVideo;
 };
 
 const Language LANGUAGES[] = {
@@ -77,17 +89,20 @@ const Language LANGUAGES[] = {
    "Main menu", {"Browse files", "Options", "Shutdown"},
    "Options", {"Reverse screen", "Brightness", "Language", "Theme"},
    {"Dark", "Light", "Matrix", "Pastel", "Sepia", "Red", "Blue", "Amber"},
-   "No readable SD card", "Empty folder"},
+   "No readable SD card", "Empty folder",
+   "Cannot play this video", "Larger than 320x172"},
   {"FR", " : ", "Vrai", "Faux",
    "Menu principal", {"Parcourir les fichiers", "Options", "Éteindre"},
    "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"},
    {"Sombre", "Clair", "Matrix", "Pastel", "Sépia", "Rouge", "Bleu", "Ambre"},
-   "Carte SD illisible ou absente", "Dossier vide"},
+   "Carte SD illisible ou absente", "Dossier vide",
+   "Vidéo illisible", "Plus grande que 320x172"},
   {"ES", ": ", "Verdadero", "Falso",
    "Menú principal", {"Explorar archivos", "Opciones", "Apagar"},
    "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"},
    {"Oscuro", "Claro", "Matrix", "Pastel", "Sepia", "Rojo", "Azul", "Ámbar"},
-   "Tarjeta SD ausente o ilegible", "Carpeta vacía"},
+   "Tarjeta SD ausente o ilegible", "Carpeta vacía",
+   "Vídeo ilegible", "Mayor que 320x172"},
 };
 const int LANGUAGE_COUNT = sizeof(LANGUAGES) / sizeof(LANGUAGES[0]);
 int language = 0;  // position in LANGUAGES
@@ -135,13 +150,18 @@ esp_lcd_panel_handle_t panel;
 uint16_t *pixels;  // what is sent to the screen
 uint8_t canvasBuffer[WIDTH * ((HEIGHT + 7) / 8)];  // what U8g2 draws, 1 bit per pixel
 u8g2_t canvas;
+QueueHandle_t clickQueue;  // finished series of clicks, filled by clickTask()
 
 // ---------- Screen ----------
 
-// Sends the pixels, then waits until the buffer can be reused
-void sendPixels() {
-  ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, 0, 0, WIDTH, HEIGHT, pixels));
+// Sends the first w x h pixels to a part of the screen, then waits until the buffer can be reused
+void drawPixels(int x, int y, int w, int h) {
+  ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel, x, y, x + w, y + h, pixels));
   ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panelIo, 0x00, nullptr, 0));
+}
+
+void sendPixels() {
+  drawPixels(0, 0, WIDTH, HEIGHT);
 }
 
 // 0xRRGGBB -> RGB565, with the high byte first as the screen expects
@@ -177,7 +197,8 @@ void initScreen() {
   if (!ledcAttach(LCD_BL, BACKLIGHT_FREQUENCY, BACKLIGHT_BITS)) Serial.println("Cannot control the backlight");
   ledcWrite(LCD_BL, 0);
 
-  pixels = (uint16_t *)heap_caps_calloc(1, SCREEN_SIZE, MALLOC_CAP_DMA);
+  // The JPEG decoder needs an aligned buffer, with some more lines than the screen
+  pixels = (uint16_t *)heap_caps_aligned_calloc(16, 1, SCREEN_SIZE + 16 * WIDTH * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
   if (!pixels) {
     Serial.println("Not enough memory for the screen");
     abort();
@@ -335,6 +356,144 @@ void drawMenu() {
   sendPixels();
 }
 
+// ---------- Videos ----------
+
+bool isVideo(String name) {
+  name.toLowerCase();
+  return name.endsWith(".mjpeg") || name.endsWith(".mjpg");
+}
+
+// Shows a message under a title for 5 seconds, or until a click
+void showMessage(const String &title, const char *message) {
+  const Theme &colors = THEMES[theme];
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  u8g2_SetFont(&canvas, u8g2_font_helvB18_tf);
+  drawCentered(28, fitText(title, WIDTH - 2 * ITEM_MARGIN).c_str());
+  u8g2_DrawHLine(&canvas, ITEM_MARGIN, 38, WIDTH - 2 * ITEM_MARGIN);
+  u8g2_SetFont(&canvas, u8g2_font_helvB14_tf);
+  drawCentered((ITEMS_TOP + ITEMS_BOTTOM + ITEM_TEXT_HEIGHT) / 2, message);
+  paintLayer(colors.accent);
+  sendPixels();
+  nextClicks(5000);
+}
+
+// Decodes one JPEG into "pixels". Returns nullptr, or the message to show if it failed.
+const char *decodeJpeg(uint8_t *data, size_t size, int *w, int *h) {
+  const Language &lang = LANGUAGES[language];
+  jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+  config.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;  // byte order expected by the screen
+  jpeg_dec_handle_t decoder = nullptr;
+  if (jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK) return lang.badVideo;
+
+  jpeg_dec_io_t io = {};
+  io.inbuf = data;
+  io.inbuf_len = size;
+  io.outbuf = (uint8_t *)pixels;
+  jpeg_dec_header_info_t info = {};
+  const char *error = nullptr;
+  if (jpeg_dec_parse_header(decoder, &io, &info) != JPEG_ERR_OK) error = lang.badVideo;
+  else if (info.width > WIDTH || info.height > HEIGHT) error = lang.largeVideo;
+  else if (jpeg_dec_process(decoder, &io) != JPEG_ERR_OK) error = lang.badVideo;
+  jpeg_dec_close(decoder);
+  *w = info.width;
+  *h = info.height;
+  return error;
+}
+
+// An MJPEG file is a series of JPEGs, each one starting with FF D8 and ending with FF D9
+struct FrameReader {
+  File file;
+  uint8_t *buffer;  // VIDEO_BUFFER_SIZE bytes
+  uint8_t *chunk;   // VIDEO_CHUNK_SIZE bytes
+  size_t start = 0, end = 0;  // unread part of the buffer
+
+  bool next(uint8_t **frame, size_t *size) {
+    size_t scan = start;
+    bool inFrame = false;
+    while (true) {
+      for (; scan + 1 < end; scan++) {
+        if (buffer[scan] != 0xFF) continue;
+        if (!inFrame && buffer[scan + 1] == 0xD8) {
+          inFrame = true;
+          start = scan;
+        } else if (inFrame && buffer[scan + 1] == 0xD9) {
+          *frame = buffer + start;
+          *size = scan + 2 - start;
+          start = scan + 2;
+          return true;
+        }
+      }
+      if (!inFrame) start = scan;
+      memmove(buffer, buffer + start, end - start);
+      scan -= start;
+      end -= start;
+      start = 0;
+      if (end + VIDEO_CHUNK_SIZE > VIDEO_BUFFER_SIZE) return false;
+      size_t n = file.read(chunk, VIDEO_CHUNK_SIZE);
+      if (n == 0) return false;
+      memcpy(buffer + end, chunk, n);
+      end += n;
+    }
+  }
+};
+
+// Plays the frames until the end of the video or 3 clicks.
+// Returns nullptr, or the message to show if nothing could be played.
+const char *playFrames(FrameReader &reader) {
+  std::fill(pixels, pixels + WIDTH * HEIGHT, 0);
+  sendPixels();
+
+  const int FRAME_MS = 1000 / VIDEO_FPS;
+  uint8_t *data;
+  size_t size;
+  uint32_t shown = 0, startTime = millis(), pausedAt = 0;
+  bool paused = false;
+
+  for (uint32_t frame = 0; reader.next(&data, &size); frame++) {
+    int32_t late;
+    while (true) {
+      int clicks = nextClicks(0);
+      if (clicks == 3) return nullptr;
+      if (clicks == 1) {
+        paused = !paused;
+        if (paused) pausedAt = millis();
+        else startTime += millis() - pausedAt;
+      }
+      late = millis() - (startTime + (uint32_t)((uint64_t)frame * 1000 / VIDEO_FPS));
+      if (!paused && late >= 0) break;
+      delay(1);
+    }
+    if (late > FRAME_MS) continue;  // skips this frame to catch up
+
+    int w, h;
+    const char *error = decodeJpeg(data, size, &w, &h);
+    if (error) {
+      if (shown) continue;  // a single damaged frame does not stop the video
+      return error;
+    }
+    drawPixels((WIDTH - w) / 2, (HEIGHT - h) / 2, w, h);
+    shown++;
+  }
+  return shown ? nullptr : LANGUAGES[language].badVideo;
+}
+
+void playVideo(const String &path) {
+  FrameReader reader;
+  reader.file = SD_MMC.open(path);
+  reader.buffer = (uint8_t *)heap_caps_malloc(VIDEO_BUFFER_SIZE, MALLOC_CAP_SPIRAM);
+  reader.chunk = (uint8_t *)heap_caps_malloc(VIDEO_CHUNK_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+
+  const char *error = LANGUAGES[language].badVideo;
+  if (!reader.buffer || !reader.chunk) Serial.println("Not enough memory for the video (is PSRAM enabled?)");
+  else if (reader.file) error = playFrames(reader);
+
+  heap_caps_free(reader.buffer);
+  heap_caps_free(reader.chunk);
+  if (error) showMessage(path.substring(path.lastIndexOf('/') + 1), error);
+}
+
 // ---------- SD card ----------
 
 // Mounts the card again each time, so that it can be changed while the reader is on
@@ -374,8 +533,14 @@ void openFolder(const String &path, const String &selectedName) {
 void openSelectedEntry() {
   if (browseMenu.count == 0) return;
   Entry entry = entries[browseMenu.selected];  // a copy, as openFolder() empties the list
-  if (entry.isFolder) openFolder(currentFolder + (currentFolder == "/" ? "" : "/") + entry.name, "");
-  // TODO: files do nothing for now
+  String path = currentFolder + (currentFolder == "/" ? "" : "/") + entry.name;
+  if (entry.isFolder) {
+    openFolder(path, "");
+  } else if (isVideo(entry.name)) {
+    playVideo(path);
+    drawMenu();
+  }
+  // TODO: the other files do nothing for now
 }
 
 // Opens the folder that contains the current one, which gets selected
@@ -418,6 +583,22 @@ int readClicks(bool rawDown, uint32_t now) {
   clicks = 0;
   seriesStart = now;
   return result;
+}
+
+// Watches the button all the time, so that no click is missed while a video plays
+void clickTask(void *) {
+  while (true) {
+    int clicks = readClicks(digitalRead(BUTTON) == LOW, millis());
+    if (clicks) xQueueSend(clickQueue, &clicks, 0);
+    delay(5);
+  }
+}
+
+// Returns the number of clicks of the next series, or 0 if there is none within "waitMs"
+int nextClicks(uint32_t waitMs) {
+  int clicks = 0;
+  xQueueReceive(clickQueue, &clicks, pdMS_TO_TICKS(waitMs));
+  return clicks;
 }
 
 // 1 click: selection down, back to the first item after the last one
@@ -477,13 +658,18 @@ void setup() {
   drawMenu();
   ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
   applyBrightness();
+
+  clickQueue = xQueueCreate(8, sizeof(int));
+  if (!clickQueue || xTaskCreatePinnedToCore(clickTask, "clicks", 3072, nullptr, 2, nullptr, 0) != pdPASS) {
+    Serial.println("Cannot watch the button");
+    abort();
+  }
 }
 
 void loop() {
-  switch (readClicks(digitalRead(BUTTON) == LOW, millis())) {
+  switch (nextClicks(100)) {
     case 1: onSingleClick(); break;
     case 2: onDoubleClick(); break;
     case 3: onTripleClick(); break;
   }
-  delay(5);
 }
