@@ -69,8 +69,12 @@ const Theme THEMES[THEME_COUNT] = {
 int theme = THEME_DARK;
 
 // Menu items, in the order of the screen
-enum { MAIN_BROWSE, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
+enum { MAIN_BROWSE, MAIN_GAMES, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
 enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
+
+// Games, in the order of the screen. Their names are the same in all languages.
+const char *const GAMES[] = {"Tetris", "Pacman", "Snake", "Flappy Bird", "Frogger", "Space Invader", "Break-brick", "Pong", "2048"};
+const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
 
 // Texts
 struct Language {
@@ -89,7 +93,7 @@ struct Language {
 
 const Language LANGUAGES[] = {
   {"EN", ": ", "True", "False",
-   "Main menu", {"Browse files", "Options", "Shutdown"},
+   "Main menu", {"Browse files", "Games", "Options", "Shutdown"},
    "Options", {"Reverse screen", "Brightness", "Language", "Theme"},
    {"Dark", "Light", "Matrix", "Pastel", "Sepia", "Red", "Blue", "Amber"},
    "No readable SD card. Insert a card formatted as FAT32 (not exFAT), then open this menu again.", "Empty folder",
@@ -105,7 +109,7 @@ const Language LANGUAGES[] = {
     "No image was found in this video. Is it really an MJPEG file?",
     "The decoder cannot handle this file."}},
   {"FR", " : ", "Vrai", "Faux",
-   "Menu principal", {"Parcourir les fichiers", "Options", "Éteindre"},
+   "Menu principal", {"Parcourir les fichiers", "Jeux", "Options", "Éteindre"},
    "Options", {"Inverser l'écran", "Luminosité", "Langue", "Thème"},
    {"Sombre", "Clair", "Matrix", "Pastel", "Sépia", "Rouge", "Bleu", "Ambre"},
    "Carte SD illisible ou absente. Insérez une carte formatée en FAT32 (pas exFAT), puis rouvrez ce menu.", "Dossier vide",
@@ -121,7 +125,7 @@ const Language LANGUAGES[] = {
     "Aucune image trouvée dans cette vidéo. Est-ce bien un fichier MJPEG ?",
     "Le décodeur ne peut pas lire ce fichier."}},
   {"ES", ": ", "Verdadero", "Falso",
-   "Menú principal", {"Explorar archivos", "Opciones", "Apagar"},
+   "Menú principal", {"Explorar archivos", "Juegos", "Opciones", "Apagar"},
    "Opciones", {"Invertir pantalla", "Brillo", "Idioma", "Tema"},
    {"Oscuro", "Claro", "Matrix", "Pastel", "Sepia", "Rojo", "Azul", "Ámbar"},
    "Tarjeta SD ausente o ilegible. Inserte una tarjeta en formato FAT32 (no exFAT) y vuelva a abrir este menú.", "Carpeta vacía",
@@ -148,10 +152,11 @@ struct Menu {
 };
 
 Menu mainMenu = {MAIN_COUNT, 0, 0};
+Menu gamesMenu = {GAME_COUNT, 0, 0};
 Menu optionsMenu = {OPTIONS_COUNT, 0, 0};
 Menu browseMenu = {0, 0, 0};
 Menu *menu = &mainMenu;  // the one on screen
-const int BROWSE_ROWS = 4;  // items on screen at the same time
+const int MAX_ROWS = 4;  // items on screen at the same time; longer menus scroll
 
 // Content of the folder shown by the browse menu
 struct Entry {
@@ -330,6 +335,7 @@ int drawParagraph(int y, int lineHeight, const String &text) {
 String menuTitle() {
   const Language &lang = LANGUAGES[language];
   if (menu == &mainMenu) return lang.mainTitle;
+  if (menu == &gamesMenu) return lang.mainItems[MAIN_GAMES];
   if (menu == &optionsMenu) return lang.optionsTitle;
   if (currentFolder == "/") return lang.mainItems[MAIN_BROWSE];
   return currentFolder.substring(currentFolder.lastIndexOf('/') + 1);
@@ -338,6 +344,7 @@ String menuTitle() {
 String itemText(int item, int maxWidth) {
   const Language &lang = LANGUAGES[language];
   if (menu == &mainMenu) return lang.mainItems[item];
+  if (menu == &gamesMenu) return GAMES[item];
 
   if (menu == &browseMenu) {
     const Entry &entry = entries[item];
@@ -357,9 +364,9 @@ String itemText(int item, int maxWidth) {
 void drawMenu() {
   const Language &lang = LANGUAGES[language];
   const Theme &colors = THEMES[theme];
-  bool browsing = menu == &browseMenu;
+  bool scrolling = menu == &browseMenu || menu->count > MAX_ROWS;
   int width = WIDTH - 2 * ITEM_MARGIN;
-  int rows = browsing ? BROWSE_ROWS : menu->count;
+  int rows = scrolling ? MAX_ROWS : menu->count;
   int height = (ITEMS_BOTTOM - ITEMS_TOP - (rows - 1) * ITEM_GAP) / rows;
 
   // Scrolls just enough to keep the selected item on screen
@@ -379,10 +386,10 @@ void drawMenu() {
   }
   paintLayer(colors.surface);
 
-  // Position in the folder, such as "3/12". The "_tf" fonts have the accented letters.
+  // Position in the list, such as "3/12". The "_tf" fonts have the accented letters.
   int titleWidth = width;
   u8g2_SetFont(&canvas, u8g2_font_helvB14_tf);
-  if (browsing && menu->count > 0) {
+  if (scrolling && menu->count > 0) {
     String position = String(menu->selected + 1) + "/" + menu->count;
     int positionWidth = u8g2_GetUTF8Width(&canvas, position.c_str());
     u8g2_DrawUTF8(&canvas, WIDTH - ITEM_MARGIN - positionWidth, 28, position.c_str());
@@ -718,6 +725,10 @@ void onDoubleClick() {
     openFolder("/", "");
   } else if (menu == &browseMenu) {
     openSelectedEntry();
+  } else if (menu == &mainMenu && mainMenu.selected == MAIN_GAMES) {
+    gamesMenu.selected = 0;
+    menu = &gamesMenu;
+    drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
     menu = &optionsMenu;
@@ -737,7 +748,7 @@ void onDoubleClick() {
     theme = (theme + 1) % THEME_COUNT;
     drawMenu();
   }
-  // TODO: Shutdown does nothing for now
+  // TODO: Shutdown and the games do nothing for now
 }
 
 // 3 clicks: back to the parent folder, or to the main menu
