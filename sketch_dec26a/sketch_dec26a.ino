@@ -3,7 +3,7 @@
 // Arduino IDE board: "Waveshare ESP32-S3-LCD-1.47"
 // Library          : U8g2 (only used for its fonts and drawing functions)
 //
-// BOOT button: 1 click = selection down, 2 clicks = open the selected item, 3 clicks = back
+// BOOT button: 1 click = selection down, 2 clicks = open or apply the selected item, 3 clicks = back
 
 #include <U8g2lib.h>
 #include "driver/spi_master.h"
@@ -43,6 +43,7 @@ struct Menu {
 const char *const MAIN_ITEMS[] = {"Browse files", "Options", "Shutdown"};
 const char *const OPTIONS_ITEMS[] = {"Reverse screen", "Brightness", "Language", "Theme"};
 enum { MAIN_BROWSE, MAIN_OPTIONS, MAIN_SHUTDOWN };  // same order as MAIN_ITEMS
+enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME };  // same order as OPTIONS_ITEMS
 
 Menu mainMenu = {"Main menu", MAIN_ITEMS, sizeof(MAIN_ITEMS) / sizeof(MAIN_ITEMS[0]), 0};
 Menu optionsMenu = {"Options", OPTIONS_ITEMS, sizeof(OPTIONS_ITEMS) / sizeof(OPTIONS_ITEMS[0]), 0};
@@ -51,6 +52,8 @@ Menu *menu = &mainMenu;  // the one on screen
 // The items share the space between ITEMS_TOP and ITEMS_BOTTOM
 const int ITEMS_TOP = 48, ITEMS_BOTTOM = 166, ITEM_GAP = 5, ITEM_MARGIN = 12;
 const int ITEM_TEXT_HEIGHT = 14;
+
+bool screenReversed = false;  // true = rotated by 180 degrees
 
 esp_lcd_panel_io_handle_t panelIo;
 esp_lcd_panel_handle_t panel;
@@ -77,6 +80,11 @@ uint8_t virtualScreen(u8x8_t *u8x8, uint8_t msg, uint8_t, void *) {
     u8x8_d_helper_display_setup_memory(u8x8, &info);
   }
   return 1;
+}
+
+// Takes effect the next time the screen is drawn
+void applyRotation() {
+  ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, screenReversed, !screenReversed));
 }
 
 void initScreen() {
@@ -117,9 +125,8 @@ void initScreen() {
   delay(120);
   ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
   ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, true));
-  // Landscape
-  ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, true));
-  ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, false, true));
+  ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, true));  // landscape
+  applyRotation();
   ESP_ERROR_CHECK(esp_lcd_panel_set_gap(panel, 0, 34));
 
   u8g2_SetupDisplay(&canvas, virtualScreen, u8x8_dummy_cb, u8x8_dummy_cb, u8x8_dummy_cb);
@@ -206,11 +213,15 @@ void onSingleClick() {
   drawMenu();
 }
 
-// 2 clicks: open the selected item
+// 2 clicks: open or apply the selected item
 void onDoubleClick() {
   if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
     menu = &optionsMenu;
+    drawMenu();
+  } else if (menu == &optionsMenu && optionsMenu.selected == OPTIONS_REVERSE) {
+    screenReversed = !screenReversed;
+    applyRotation();
     drawMenu();
   }
   // TODO: the other items do nothing for now
