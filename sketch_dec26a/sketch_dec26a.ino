@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <vector>
 #include "driver/spi_master.h"
+#include "esp32-hal-periman.h"
 #include "esp_heap_caps.h"
 #include "esp_jpeg_common.h"
 #include "esp_jpeg_dec.h"
@@ -53,10 +54,21 @@ struct FrameReader;  // defined below; the Arduino IDE needs its name before the
 
 // Books
 const uint32_t WORDS_PER_MINUTE = 300;  // reading speed, 100 to 500 in steps of 25
-const int PROGRESS_BAR_COUNT = 6;  // none, then mocks 1 to 5
+const int PROGRESS_BAR_COUNT = 6;  // none, mocks 1 to 4, then the battery
+const int BATTERY_BAR = 5;
 const int PROGRESS_PERCENT = 42;   // TODO: the real progress
 const int PROGRESS_HEIGHT = 22;
 int progressBar = 0;  // 0 = none
+
+// Battery: a 3.7 V lithium cell. Its voltage is divided by 3 (200K and 100K resistors) before the pin.
+const int BATTERY_PIN = 1;
+const int BATTERY_DIVIDER = 3;
+const int BATTERY_MIN_MV = 2500, BATTERY_MAX_MV = 4500;  // no working lithium cell is outside of this range
+const uint32_t BATTERY_PERIOD_MS = 5000;  // between two measurements
+// Voltage of the cell at 0%, 5%, 10%... 100%. It doesn't depend on the capacity (800 mAh here).
+constexpr int BATTERY_CURVE[] = {3270, 3610, 3690, 3710, 3730, 3750, 3770, 3790, 3800, 3820, 3840,
+                                 3850, 3870, 3910, 3950, 3980, 4020, 4080, 4110, 4150, 4200};
+const int BATTERY_CURVE_COUNT = sizeof(BATTERY_CURVE) / sizeof(BATTERY_CURVE[0]);
 
 // Themes
 struct Theme {
@@ -686,14 +698,59 @@ String showableText(const std::string &text) {
   return result.c_str();
 }
 
+// Estimates the charge of the battery from its voltage
+int batteryPercent(int mv) {
+  if (mv <= BATTERY_CURVE[0]) return 0;
+  for (int i = 1; i < BATTERY_CURVE_COUNT; i++) {
+    int low = BATTERY_CURVE[i - 1], high = BATTERY_CURVE[i];
+    if (mv < high) return 5 * (i - 1) + 5 * (mv - low) / (high - low);
+  }
+  return 100;
+}
+
+// Measures the battery. Returns nullptr if it worked, otherwise a summary of the problem.
+const char *readBattery(int *percent) {
+  const int SAMPLES = 16;  // averaged, as a single measurement is not very stable
+  int raw = analogRead(BATTERY_PIN);
+  int sum = 0;
+  for (int i = 0; i < SAMPLES; i++) sum += analogReadMilliVolts(BATTERY_PIN);
+  // These functions return 0 when they fail, just like without any voltage
+  bool failed = perimanGetPinBusType(BATTERY_PIN) != ESP32_BUS_TYPE_ADC_ONESHOT || (sum == 0 && raw > 100);
+  if (failed) return "can't read battery status";
+
+  int mv = sum * BATTERY_DIVIDER / SAMPLES;
+  if (mv < BATTERY_MIN_MV) return "no battery";
+  if (mv > BATTERY_MAX_MV) return "battery voltage too high";
+  *percent = batteryPercent(mv);
+  return nullptr;
+}
+
+// Returns the text of the battery bar and sets its value, which is 0 if there is a problem
+String batteryText(int *percent) {
+  static bool measured = false;
+  static uint32_t lastMeasure = 0;
+  static int lastPercent = 0;
+  static const char *problem = nullptr;
+  if (!measured || millis() - lastMeasure >= BATTERY_PERIOD_MS) {
+    problem = readBattery(&lastPercent);
+    lastMeasure = millis();
+    measured = true;
+  }
+  *percent = problem ? 0 : lastPercent;
+  return problem ? String(problem) : String("battery: ") + lastPercent + "%";
+}
+
 // Draws the current progress bar at the bottom of the canvas. The text is inverted where the bar is filled.
 void drawProgressBar() {
   if (progressBar == 0) return;
   const int width = WIDTH - 2 * ITEM_MARGIN;
   const int top = HEIGHT - ITEM_MARGIN - PROGRESS_HEIGHT;
-  String text = String("progress bar mock ") + progressBar + ": " + PROGRESS_PERCENT + "%";
+  int percent = PROGRESS_PERCENT;
+  String text = progressBar == BATTERY_BAR ? batteryText(&percent)
+                                           : String("progress bar mock ") + progressBar + ": " + percent + "%";
   u8g2_DrawFrame(&canvas, ITEM_MARGIN, top, width, PROGRESS_HEIGHT);
-  u8g2_DrawBox(&canvas, ITEM_MARGIN, top, width * PROGRESS_PERCENT / 100, PROGRESS_HEIGHT);
+  int filled = width * percent / 100;
+  if (filled > 0) u8g2_DrawBox(&canvas, ITEM_MARGIN, top, filled, PROGRESS_HEIGHT);
   u8g2_SetFont(&canvas, u8g2_font_helvB12_tf);
   u8g2_SetDrawColor(&canvas, 2);  // XOR: each pixel of the text inverts what is behind it
   drawCentered(top + (PROGRESS_HEIGHT + 12) / 2, text.c_str());
