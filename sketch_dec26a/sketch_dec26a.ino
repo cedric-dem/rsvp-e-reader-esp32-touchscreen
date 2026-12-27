@@ -8,7 +8,8 @@
 //
 // Videos: .mjpeg or .mjpg files, 320x172 at most, no sound
 // Images: .jpg or .jpeg files, 2 clicks = back to the folder
-// Books : .txt or .epub files, shown one word at a time, 3 clicks = back to the folder
+// Books : .txt or .epub files, shown one word at a time,
+//         2 clicks = next progress bar, 3 clicks = back to the folder
 
 #include <Preferences.h>
 #include <SD_MMC.h>
@@ -52,6 +53,10 @@ struct FrameReader;  // defined below; the Arduino IDE needs its name before the
 
 // Books
 const uint32_t WORDS_PER_MINUTE = 300;  // reading speed, 100 to 500 in steps of 25
+const int PROGRESS_BAR_COUNT = 6;  // none, then mocks 1 to 5
+const int PROGRESS_PERCENT = 42;   // TODO: the real progress
+const int PROGRESS_HEIGHT = 22;
+int progressBar = 0;  // 0 = none
 
 // Themes
 struct Theme {
@@ -681,6 +686,20 @@ String showableText(const std::string &text) {
   return result.c_str();
 }
 
+// Draws the current progress bar at the bottom of the canvas. The text is inverted where the bar is filled.
+void drawProgressBar() {
+  if (progressBar == 0) return;
+  const int width = WIDTH - 2 * ITEM_MARGIN;
+  const int top = HEIGHT - ITEM_MARGIN - PROGRESS_HEIGHT;
+  String text = String("progress bar mock ") + progressBar + ": " + PROGRESS_PERCENT + "%";
+  u8g2_DrawFrame(&canvas, ITEM_MARGIN, top, width, PROGRESS_HEIGHT);
+  u8g2_DrawBox(&canvas, ITEM_MARGIN, top, width * PROGRESS_PERCENT / 100, PROGRESS_HEIGHT);
+  u8g2_SetFont(&canvas, u8g2_font_helvB12_tf);
+  u8g2_SetDrawColor(&canvas, 2);  // XOR: each pixel of the text inverts what is behind it
+  drawCentered(top + (PROGRESS_HEIGHT + 12) / 2, text.c_str());
+  u8g2_SetDrawColor(&canvas, 1);
+}
+
 // Shows a word in the middle of the screen, with the largest font that fits
 void drawWord(const std::string &text) {
   // The "_te" fonts have more accented letters than the "_tf" ones
@@ -698,6 +717,7 @@ void drawWord(const std::string &text) {
   }
   // Same baseline for all the words, whatever their letters
   drawCentered(HEIGHT / 2 + 12, fitText(shown, maxWidth).c_str());
+  drawProgressBar();
   paintLayer(colors.accent);
   sendPixels();
 }
@@ -746,7 +766,12 @@ void readBook(const String &path) {
       found = book.nextWord(next);  // during the display, as a new chapter takes some time to load
       while (true) {
         uint32_t elapsed = millis() - start;
-        if (nextClicks(elapsed < duration ? duration - elapsed : 0) == 3) return;
+        int clicks = nextClicks(elapsed < duration ? duration - elapsed : 0);
+        if (clicks == 3) return;
+        if (clicks == 2) {
+          progressBar = (progressBar + 1) % PROGRESS_BAR_COUNT;
+          drawWord(current);
+        }
         if (millis() - start >= duration) break;
       }
       current.swap(next);
