@@ -51,7 +51,7 @@ const size_t VIDEO_CHUNK_SIZE = 16 * 1024;    // read from the SD card at once
 struct FrameReader;  // defined below; the Arduino IDE needs its name before the first function
 
 // Books
-const uint32_t WORD_MS = 1000;  // how long each word is shown
+const uint32_t WORDS_PER_MINUTE = 300;  // reading speed, 100 to 500 in steps of 25
 
 // Themes
 struct Theme {
@@ -702,6 +702,24 @@ void drawWord(const std::string &text) {
   sendPixels();
 }
 
+// How long a word is shown, in ms:
+// 60000 / WORDS_PER_MINUTE, + 5% per character after the 5th, x2 after . ! ? and x1.5 after , ; :
+uint32_t wordDuration(const std::string &word) {
+  uint32_t length = 0;  // in characters, as an accented letter takes several bytes
+  for (char c : word) {
+    if ((c & 0xC0) != 0x80 && c != ' ') length++;  // no space, as in "Hello !"
+  }
+  uint32_t twentieths = 20 + (length > 5 ? length - 5 : 0);
+
+  uint32_t halves = 2;
+  char last = word.empty() ? ' ' : word.back();
+  if (last == '.' || last == '!' || last == '?') halves = 4;
+  else if (last == ',' || last == ';' || last == ':') halves = 3;
+
+  // Whole numbers only, divided once at the end, so that the result is exactly rounded down
+  return 60000 * twentieths * halves / (WORDS_PER_MINUTE * 20 * 2);
+}
+
 // Shows a book word by word, until its end or 3 clicks
 void readBook(const String &path) {
   drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].loading, "");
@@ -724,12 +742,12 @@ void readBook(const String &path) {
     }
     while (found) {
       drawWord(current);
-      uint32_t start = millis();
+      uint32_t start = millis(), duration = wordDuration(current);
       found = book.nextWord(next);  // during the display, as a new chapter takes some time to load
       while (true) {
         uint32_t elapsed = millis() - start;
-        if (nextClicks(elapsed < WORD_MS ? WORD_MS - elapsed : 0) == 3) return;
-        if (millis() - start >= WORD_MS) break;
+        if (nextClicks(elapsed < duration ? duration - elapsed : 0) == 3) return;
+        if (millis() - start >= duration) break;
       }
       current.swap(next);
     }
