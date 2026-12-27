@@ -53,8 +53,10 @@ const size_t VIDEO_CHUNK_SIZE = 16 * 1024;    // read from the SD card at once
 struct FrameReader;  // defined below; the Arduino IDE needs its name before the first function
 
 // Books
-const uint32_t WORDS_PER_MINUTE = 300;  // reading speed, 100 to 500 in steps of 25
-const int PROGRESS_BAR_COUNT = 6;  // none, mocks 1 to 4, then the battery
+const uint32_t WORDS_PER_MINUTE = 300;  // reading speed, in steps of 25
+const uint32_t MIN_WORDS_PER_MINUTE = 100, MAX_WORDS_PER_MINUTE = 500;
+const int PROGRESS_BAR_COUNT = 6;  // none, reading speed, mocks 2 to 4, battery
+const int SPEED_BAR = 1;
 const int BATTERY_BAR = 5;
 const int PROGRESS_PERCENT = 42;   // TODO: the real progress
 const int PROGRESS_HEIGHT = 22;
@@ -737,7 +739,7 @@ String batteryText(int *percent) {
     measured = true;
   }
   *percent = problem ? 0 : lastPercent;
-  return problem ? String(problem) : String("battery: ") + lastPercent + "%";
+  return problem ? String(problem) : String("battery : ") + lastPercent + "%";
 }
 
 // Draws the current progress bar at the bottom of the canvas. The text is inverted where the bar is filled.
@@ -746,8 +748,15 @@ void drawProgressBar() {
   const int width = WIDTH - 2 * ITEM_MARGIN;
   const int top = HEIGHT - ITEM_MARGIN - PROGRESS_HEIGHT;
   int percent = PROGRESS_PERCENT;
-  String text = progressBar == BATTERY_BAR ? batteryText(&percent)
-                                           : String("progress bar mock ") + progressBar + ": " + percent + "%";
+  String text;
+  if (progressBar == SPEED_BAR) {
+    percent = 100 * (WORDS_PER_MINUTE - MIN_WORDS_PER_MINUTE) / (MAX_WORDS_PER_MINUTE - MIN_WORDS_PER_MINUTE);
+    text = String("reading speed : ") + WORDS_PER_MINUTE + " wpm";
+  } else if (progressBar == BATTERY_BAR) {
+    text = batteryText(&percent);
+  } else {
+    text = String("progress bar mock ") + progressBar + ": " + percent + "%";
+  }
   u8g2_DrawFrame(&canvas, ITEM_MARGIN, top, width, PROGRESS_HEIGHT);
   int filled = width * percent / 100;
   if (filled > 0) u8g2_DrawBox(&canvas, ITEM_MARGIN, top, filled, PROGRESS_HEIGHT);
