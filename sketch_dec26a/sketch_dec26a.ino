@@ -55,12 +55,14 @@ struct FrameReader;  // defined below; the Arduino IDE needs its name before the
 // Books
 const uint32_t WORDS_PER_MINUTE = 300;  // reading speed, in steps of 25
 const uint32_t MIN_WORDS_PER_MINUTE = 100, MAX_WORDS_PER_MINUTE = 500;
-const int PROGRESS_BAR_COUNT = 6;  // none, reading speed, mocks 2 to 4, battery
+const int PROGRESS_BAR_COUNT = 6;  // none, reading speed, chapter, mocks 3 and 4, battery
 const int SPEED_BAR = 1;
+const int CHAPTER_BAR = 2;
 const int BATTERY_BAR = 5;
 const int PROGRESS_PERCENT = 42;   // TODO: the real progress
 const int PROGRESS_HEIGHT = 22;
 int progressBar = 0;  // 0 = none
+int bookChapter = 0, bookChapterCount = 0;  // of the word on the screen
 
 // Battery: a 3.7 V lithium cell. Its voltage is divided by 3 (200K and 100K resistors) before the pin.
 const int BATTERY_PIN = 1;
@@ -752,6 +754,9 @@ void drawProgressBar() {
   if (progressBar == SPEED_BAR) {
     percent = 100 * (WORDS_PER_MINUTE - MIN_WORDS_PER_MINUTE) / (MAX_WORDS_PER_MINUTE - MIN_WORDS_PER_MINUTE);
     text = String("reading speed : ") + WORDS_PER_MINUTE + " wpm";
+  } else if (progressBar == CHAPTER_BAR) {
+    percent = bookChapterCount > 0 ? 100 * bookChapter / bookChapterCount : 0;
+    text = String("chapter : ") + bookChapter + "/" + bookChapterCount;
   } else if (progressBar == BATTERY_BAR) {
     text = batteryText(&percent);
   } else {
@@ -827,6 +832,8 @@ void readBook(const String &path) {
       reason = REASON_NO_TEXT;
     }
     while (found) {
+      bookChapter = book.getChapter();  // before nextWord(), which can go to the next chapter
+      bookChapterCount = book.getChapterCount();
       drawWord(current);
       uint32_t start = millis(), duration = wordDuration(current);
       found = book.nextWord(next);  // during the display, as a new chapter takes some time to load

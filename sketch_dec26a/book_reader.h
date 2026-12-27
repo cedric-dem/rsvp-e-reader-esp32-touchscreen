@@ -1,7 +1,8 @@
 // Reads .txt and .epub files word by word.
 //
 // An EPUB is a ZIP file that contains one web page per chapter. Only one chapter is in memory at a time.
-// A text file is loaded as a whole. Everything is converted to UTF-8.
+// A text file is loaded as a whole. Its chapters are separated by the word "<New_Page>".
+// Everything is converted to UTF-8.
 //
 // Not supported: EPUBs protected by DRM, ZIP64 (files over 4 GB).
 #pragma once
@@ -371,7 +372,10 @@ public:
     if (isEpub) return openEpub();
     Reason reason = readFile(0, file->size(), text);
     if (reason != REASON_NONE) return reason;
-    return prepareText(false);
+    reason = prepareText(false);
+    chapter = 1;
+    chapterCount = 1 + countPageMarks();
+    return reason;
   }
 
   // Finds the next word. Returns false at the end of the book, or if something failed: see "error".
@@ -380,6 +384,11 @@ public:
     std::string token;
     while (true) {
       while (readToken(token)) {
+        if (chapters.empty() && token == PAGE_MARK) {  // only in text files; never shown
+          chapter++;
+          if (result.empty()) continue;
+          return true;
+        }
         // A punctuation mark alone is shown with the word that it belongs to, such as "- Hello" or "Hello !"
         if (!result.empty()) result += ' ';
         result += token;
@@ -401,9 +410,14 @@ public:
     }
   }
 
+  // Chapter of the last word found, from 1 to getChapterCount()
+  int getChapter() const { return chapter; }
+  int getChapterCount() const { return chapterCount; }
+
   Reason error = REASON_NONE;
 
 private:
+  static constexpr const char *PAGE_MARK = "<New_Page>";
   static const size_t MAX_WORD = 100;  // bytes; the screen cannot show more
   static const size_t CHUNK = 16 * 1024;
 
@@ -412,7 +426,8 @@ private:
   size_t position = 0;  // in the text
   Buffer directory;     // list of the files inside the ZIP
   std::vector<std::string> chapters;  // names of the files inside the ZIP, in reading order
-  size_t chapter = 0;   // next one to load
+  size_t chapter = 0;   // number of the current one, which is also the position of the next one in the list
+  size_t chapterCount = 0;
 
   // ----- Words -----
 
@@ -421,6 +436,17 @@ private:
     if (!convertToUtf8(text)) return memoryFailure(text.size);
     simplifyText(text, isHtml);
     return REASON_NONE;
+  }
+
+  // Counts the page marks of a text file, once it is simplified: only spaces separate the words
+  size_t countPageMarks() const {
+    const char *data = (const char *)text.data, *end = data + text.size;
+    const size_t length = strlen(PAGE_MARK);
+    size_t count = 0;
+    for (const char *in = data; (in = findText(in, end, PAGE_MARK)) < end; in += length) {
+      if ((in == data || in[-1] == ' ') && (in + length == end || in[length] == ' ')) count++;
+    }
+    return count;
   }
 
   bool readToken(std::string &token) {
@@ -627,6 +653,7 @@ private:
       }
     });
     if (chapters.empty()) return fail(REASON_NO_TEXT, "No chapters in " + package);
+    chapterCount = chapters.size();
     return REASON_NONE;
   }
 };
