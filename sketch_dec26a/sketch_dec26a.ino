@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048 exists for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048 and Snake exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -21,6 +21,7 @@
 #include "board.h"
 #include "book_reader.h"
 #include "game_2048.h"
+#include "game_snake.h"
 #include "image_decoder.h"
 
 const int WIDTH = 320;
@@ -87,7 +88,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0;  // position in GAMES
+const int GAME_2048 = 0, GAME_SNAKE = 8;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -863,12 +864,59 @@ void fillTile(int left, int top, int size, uint32_t rgb) {
   }
 }
 
-// The board is on the right, the score on the left
+// The board of a game is a square on the right of the screen
+const int GAME_BOARD = 156;
+const int GAME_LEFT = WIDTH - ITEM_MARGIN - GAME_BOARD, GAME_TOP = (HEIGHT - GAME_BOARD) / 2;
+const uint32_t RESTART_DELAY_MS = 1000;  // so that a swipe too many doesn't hide the end of a game
+
+// Draws the texts on the left of the board. "over" shows how to play again.
+void drawGameSide(const char *title, uint32_t score, uint32_t best, const char *status, bool over) {
+  const Language &lang = LANGUAGES[language];
+  auto drawSide = [&](int y, const uint8_t *font, const String &text) {
+    const int width = GAME_LEFT - 2 * ITEM_MARGIN;
+    u8g2_SetFont(&canvas, font);
+    String shown = fitText(text, width);
+    u8g2_DrawUTF8(&canvas, ITEM_MARGIN + (width - u8g2_GetUTF8Width(&canvas, shown.c_str())) / 2, y, shown.c_str());
+  };
+  drawSide(28, u8g2_font_helvB18_tf, title);
+  drawSide(47, u8g2_font_helvR12_tf, lang.score);
+  drawSide(64, u8g2_font_helvB14_tf, String(score));
+  drawSide(83, u8g2_font_helvR12_tf, lang.bestScore);
+  drawSide(100, u8g2_font_helvB14_tf, String(best));
+  drawSide(124, u8g2_font_helvB14_tf, status);
+  if (over) drawSide(142, u8g2_font_helvR10_tf, lang.playAgain);
+  drawSide(158, u8g2_font_helvR10_tf, lang.exitGame);
+}
+
+// (1, 0) = right, (0, 1) = down
+void swipeDirection(Swipe swipe, int *dx, int *dy) {
+  *dx = swipe == SWIPE_RIGHT ? 1 : swipe == SWIPE_LEFT ? -1 : 0;
+  *dy = swipe == SWIPE_DOWN ? 1 : swipe == SWIPE_UP ? -1 : 0;
+}
+
+// The best scores are kept with the settings
+uint32_t loadBest(const char *key) {
+  if (!preferences.begin(SETTINGS_NAME, false)) return 0;
+  uint32_t best = preferences.getUInt(key, 0);
+  preferences.end();
+  return best;
+}
+
+void saveBest(const char *key, uint32_t best) {
+  bool saved = preferences.begin(SETTINGS_NAME, false);
+  if (saved) {
+    saved = preferences.putUInt(key, best) > 0;
+    preferences.end();
+  }
+  if (!saved) Serial.println("Cannot save the best score");
+}
+
+// ---------- 2048 ----------
+
 void draw2048(const Game2048 &game, uint32_t best, bool over) {
   static const uint8_t *const FONTS[] = {u8g2_font_helvB18_tf, u8g2_font_helvB14_tf, u8g2_font_helvB10_tf, u8g2_font_helvB08_tf};
   const int TILE = 36, GAP = 4;
-  const int BOARD = Game2048::SIZE * (TILE + GAP) - GAP;
-  const int LEFT = WIDTH - ITEM_MARGIN - BOARD, TOP = (HEIGHT - BOARD) / 2;
+  static_assert(Game2048::SIZE * (TILE + GAP) - GAP == GAME_BOARD);
   const int DARK_TILES = 3;  // 2, 4 and 8 are close to the background, the others to the color of the text
   const Language &lang = LANGUAGES[language];
   const Theme &colors = THEMES[theme];
@@ -882,7 +930,7 @@ void draw2048(const Game2048 &game, uint32_t best, bool over) {
     for (int row = 0; row < Game2048::SIZE; row++) {
       for (int column = 0; column < Game2048::SIZE; column++) {
         const int tile = game.cells[row][column];
-        const int left = LEFT + column * (TILE + GAP), top = TOP + row * (TILE + GAP);
+        const int left = GAME_LEFT + column * (TILE + GAP), top = GAME_TOP + row * (TILE + GAP);
         if (tile == 0) {
           if (dark) fillTile(left, top, TILE, mixColors(colors.base, colors.surface, 40));
           continue;
@@ -905,21 +953,7 @@ void draw2048(const Game2048 &game, uint32_t best, bool over) {
   }
 
   // Same color as the numbers of the dark tiles
-  auto drawSide = [&](int y, const uint8_t *font, const String &text) {
-    const int width = LEFT - 2 * ITEM_MARGIN;
-    u8g2_SetFont(&canvas, font);
-    String shown = fitText(text, width);
-    u8g2_DrawUTF8(&canvas, ITEM_MARGIN + (width - u8g2_GetUTF8Width(&canvas, shown.c_str())) / 2, y, shown.c_str());
-  };
-  drawSide(28, u8g2_font_helvB18_tf, GAMES[GAME_2048]);
-  drawSide(47, u8g2_font_helvR12_tf, lang.score);
-  drawSide(64, u8g2_font_helvB14_tf, String(game.score));
-  drawSide(83, u8g2_font_helvR12_tf, lang.bestScore);
-  drawSide(100, u8g2_font_helvB14_tf, String(best));
-  if (over) drawSide(124, u8g2_font_helvB14_tf, lang.gameOver);
-  else if (game.hasWon()) drawSide(124, u8g2_font_helvB14_tf, lang.gameWon);
-  if (over) drawSide(142, u8g2_font_helvR10_tf, lang.playAgain);
-  drawSide(158, u8g2_font_helvR10_tf, lang.exitGame);
+  drawGameSide(GAMES[GAME_2048], game.score, best, over ? lang.gameOver : game.hasWon() ? lang.gameWon : "", over);
   paintLayer(colors.accent);
   sendPixels();
 }
@@ -935,28 +969,11 @@ void start2048(Game2048 &game) {
   addRandomTile(game);
 }
 
-// The best score is kept with the settings
-uint32_t loadBest2048() {
-  if (!preferences.begin(SETTINGS_NAME, false)) return 0;
-  uint32_t best = preferences.getUInt("best2048", 0);
-  preferences.end();
-  return best;
-}
-
-void saveBest2048(uint32_t best) {
-  bool saved = preferences.begin(SETTINGS_NAME, false);
-  if (saved) {
-    saved = preferences.putUInt("best2048", best) > 0;
-    preferences.end();
-  }
-  if (!saved) Serial.println("Cannot save the best score");
-}
-
 // Plays until the BOOT button is pressed. The game goes on after 2048.
 void play2048() {
-  const uint32_t RESTART_DELAY_MS = 1000;  // so that a swipe too many doesn't hide the final board
+  const char *const BEST = "best2048";
   Game2048 game;
-  uint32_t best = loadBest2048(), savedBest = best;
+  uint32_t best = loadBest(BEST), savedBest = best;
   bool over = false;
   uint32_t overTime = 0;
 
@@ -970,8 +987,8 @@ void play2048() {
       start2048(game);
       over = false;
     } else {
-      int dx = swipe == SWIPE_RIGHT ? 1 : swipe == SWIPE_LEFT ? -1 : 0;
-      int dy = swipe == SWIPE_DOWN ? 1 : swipe == SWIPE_UP ? -1 : 0;
+      int dx, dy;
+      swipeDirection(swipe, &dx, &dy);
       if (!game.move(dx, dy)) continue;
       addRandomTile(game);
       best = max(best, game.score);
@@ -980,11 +997,97 @@ void play2048() {
     }
     draw2048(game, best, over);
     if (over && best != savedBest) {
-      saveBest2048(best);
+      saveBest(BEST, best);
       savedBest = best;
     }
   }
-  if (best != savedBest) saveBest2048(best);
+  if (best != savedBest) saveBest(BEST, best);
+}
+
+// ---------- Snake ----------
+
+void drawSnake(const SnakeGame &game, uint32_t best, bool over) {
+  const int CELL = GAME_BOARD / SnakeGame::SIZE;
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  fillTile(GAME_LEFT, GAME_TOP, GAME_BOARD, mixColors(colors.base, colors.surface, 60));
+  // Draws a square in the middle of a cell
+  auto drawCell = [&](int cell, int size, uint32_t rgb) {
+    const int margin = (CELL - size) / 2;
+    fillTile(GAME_LEFT + cell % SnakeGame::SIZE * CELL + margin, GAME_TOP + cell / SnakeGame::SIZE * CELL + margin, size, rgb);
+  };
+  if (game.food >= 0) drawCell(game.food, CELL - 4, colors.accent);
+  // The head is brighter than the body
+  for (int i = game.length - 1; i >= 0; i--) {
+    drawCell(game.body[i], CELL, i == 0 ? colors.accent : mixColors(colors.surface, colors.accent, 60));
+  }
+
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_SNAKE], game.score(), best, game.hasWon() ? lang.gameWon : over ? lang.gameOver : "", over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+void startSnake(SnakeGame &game) {
+  game = SnakeGame();
+  game.placeFood(random(SnakeGame::CELLS - game.length));
+}
+
+// Plays until the BOOT button is pressed. The snake waits for a first swipe.
+void playSnake() {
+  const int SLOWEST_MS = 260, FASTEST_MS = 110;  // time between two moves
+  const int FASTER_MS = 4;                       // removed each time the snake eats
+  const char *const BEST = "bestSnake";
+  enum { WAITING, RUNNING, OVER } state = WAITING;
+  SnakeGame game;
+  uint32_t best = loadBest(BEST), savedBest = best;
+  uint32_t lastMove = 0;
+
+  startSnake(game);
+  drawSnake(game, best, false);
+  while (!isBootPressed()) {
+    int dx, dy;
+    if (state != RUNNING) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (swipe == SWIPE_NONE) continue;
+      if (state == WAITING) {
+        swipeDirection(swipe, &dx, &dy);
+        game.turn(dx, dy);
+        state = RUNNING;
+      } else if (millis() - lastMove >= RESTART_DELAY_MS) {
+        startSnake(game);
+        state = WAITING;
+        drawSnake(game, best, false);
+      }
+      continue;
+    }
+
+    if (millis() - lastMove < (uint32_t)max(FASTEST_MS, SLOWEST_MS - FASTER_MS * game.score())) {
+      delay(5);
+      continue;
+    }
+    lastMove = millis();
+    // One turn per move: the next swipes stay in the queue, so that two quick ones make a U-turn
+    for (Swipe swipe = nextSwipe(0); swipe != SWIPE_NONE; swipe = nextSwipe(0)) {
+      swipeDirection(swipe, &dx, &dy);
+      if (game.turn(dx, dy)) break;
+    }
+    SnakeGame::Result result = game.move();
+    if (result == SnakeGame::ATE) {
+      best = max(best, (uint32_t)game.score());
+      if (!game.hasWon()) game.placeFood(random(SnakeGame::CELLS - game.length));
+    }
+    if (result == SnakeGame::DIED || game.hasWon()) state = OVER;
+    drawSnake(game, best, state == OVER);
+    if (state == OVER && best != savedBest) {
+      saveBest(BEST, best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest(BEST, best);
 }
 
 // ---------- SD card ----------
@@ -1117,6 +1220,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_2048) {
     play2048();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_SNAKE) {
+    playSnake();
     drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
