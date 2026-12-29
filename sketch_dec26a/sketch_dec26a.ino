@@ -84,7 +84,7 @@ enum { MAIN_BROWSE, MAIN_GAMES, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
 enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
 
 // Games, in the order of the screen. Their names are the same in all languages.
-const char *const GAMES[] = {"2048", "Break-brick", "Flappy Bird", "Frogger", "Pacman", "Pong", "Snake", "Space Invader", "Tetris"};
+const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
 
 // Texts
