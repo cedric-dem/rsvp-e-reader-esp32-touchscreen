@@ -1,7 +1,8 @@
 // Reads .txt and .epub files word by word.
 //
-// An EPUB is a ZIP file that contains one web page per chapter. Only one chapter is in memory at a time.
-// A text file is loaded as a whole. Its chapters are separated by the word "<New_Page>".
+// An EPUB is a ZIP file that contains one web page per chapter.
+// The chapters of a text file are separated by the word "<New_Page>".
+// The text is read little by little, so that books of any size work without PSRAM.
 // Everything is converted to UTF-8.
 //
 // Not supported: EPUBs protected by DRM, ZIP64 (files over 4 GB).
@@ -12,13 +13,13 @@
 #include <map>
 #include <string>
 #include <vector>
-#include "esp_heap_caps.h"
+#include "board.h"
 #include "miniz.h"  // decompression, included in the ROM of the ESP32
 #include "reason.h"
 
 // ---------- Memory ----------
 
-// A block of PSRAM, followed by a zero
+// A large block of memory, followed by a zero
 struct Buffer {
   uint8_t *data = nullptr;
   size_t size = 0;
@@ -36,7 +37,7 @@ struct Buffer {
 
   bool allocate(size_t newSize) {
     clear();
-    data = (uint8_t *)heap_caps_malloc(newSize + 1, MALLOC_CAP_SPIRAM);
+    data = (uint8_t *)heap_caps_malloc(newSize + 1, BIG_MEMORY);
     if (!data) return false;
     size = newSize;
     data[size] = 0;
@@ -87,12 +88,13 @@ inline size_t readUtf8(const uint8_t *in, const uint8_t *end, uint32_t *c) {
   return length;
 }
 
+// Characters 0x80 to 0x9F of Windows-1252; the next ones are the same as in Unicode
+inline const uint16_t WINDOWS_1252[32] = {
+  0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+  0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178};
+
 // Converts a text to UTF-8 if it is in UTF-16 or in Windows-1252 (old Western European files)
 inline bool convertToUtf8(Buffer &text) {
-  // Characters 0x80 to 0x9F of Windows-1252; the next ones are the same as in Unicode
-  static const uint16_t WINDOWS_1252[32] = {
-    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
-    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178};
   const uint8_t *in = text.data, *end = text.data + text.size;
   Buffer converted;
   uint8_t *out;
@@ -315,52 +317,295 @@ inline bool isInlineTag(const std::string &name) {
   return false;
 }
 
-// Position after an element whose content is not shown, such as <style>
-inline const char *skipElement(const Tag &tag, const char *end) {
-  std::string close = "</" + tag.name;
-  const char *in = std::search(tag.end, end, close.begin(), close.end(), [](char a, char b) { return tolower((uint8_t)a) == b; });
-  if (in == end) return tag.end;
-  return std::min(std::find(in, end, '>') + 1, end);
+// ---------- Streams ----------
+
+inline Reason fail(Reason reason, const std::string &details) {
+  errorDetails = details.c_str();
+  return reason;
 }
 
-// Simplifies the characters of a UTF-8 text, and removes its tags if it is a web page.
-// The result replaces the text, which is possible as it is never longer.
-inline void simplifyText(Buffer &text, bool isHtml) {
-  const char *in = (const char *)text.data, *end = in + text.size;
-  uint8_t *out = text.data;
-  Tag tag;
-  while (in < end) {
-    uint32_t c;
-    size_t length = 0;
-    if (isHtml && *in == '<') {
-      const char *next = skipComment(in, end);
-      if (next) {
-        in = next;
-        continue;
-      }
-      if (end - in >= 9 && !memcmp(in, "<![CDATA[", 9)) {
-        in += 9;
-        continue;
-      }
-      tag.read(in, end);
-      bool hidden = tag.name == "head" || tag.name == "script" || tag.name == "style" || tag.name == "svg";
-      bool hasContent = !tag.closing && tag.end - tag.start >= 2 && tag.end[-2] != '/';
-      in = hidden && hasContent ? skipElement(tag, end) : tag.end;
-      if (!isInlineTag(tag.name)) *out++ = ' ';
-      continue;
-    }
-    if (isHtml && *in == '&') length = readEntity(in, end, &c);
-    if (length == 0) length = readUtf8((const uint8_t *)in, (const uint8_t *)end, &c);
-    if (length == 0) {
-      c = '?';
-      length = 1;
-    }
-    in += length;  // before writing, as the result can take the same place
-    out += writeSimplified(out, c);
-  }
-  text.size = out - text.data;
-  *out = 0;
+inline Reason memoryFailure(size_t size) {
+  return fail(REASON_MEMORY, "Needs " + std::to_string(size / 1024) + " KB" + MEMORY_HINT);
 }
+
+// Reads a part of a file from its start to its end, and decompresses it if needed
+class ByteStream {
+public:
+  Reason error = REASON_NONE;
+
+  ByteStream() {}
+  ByteStream(const ByteStream &) = delete;
+  ByteStream &operator=(const ByteStream &) = delete;
+  ~ByteStream() {
+    heap_caps_free(input);
+    heap_caps_free(window);
+    heap_caps_free(decompressor);
+  }
+
+  Reason open(File &source, size_t start, size_t size, bool isCompressed) {
+    file = &source;
+    left = size;
+    compressed = isCompressed;
+    finished = false;
+    error = REASON_NONE;
+    next = end = inputNext = inputEnd = nullptr;
+    windowPosition = 0;
+    // The SD card is much faster with this kind of memory
+    if (!input) input = (uint8_t *)heap_caps_malloc(INPUT_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (!input) return error = memoryFailure(INPUT_SIZE);
+    if (compressed) {
+      if (!window) window = (uint8_t *)heap_caps_malloc(TINFL_LZ_DICT_SIZE, MALLOC_CAP_8BIT);
+      if (!decompressor) decompressor = (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_8BIT);
+      if (!window || !decompressor) return error = memoryFailure(TINFL_LZ_DICT_SIZE + sizeof(tinfl_decompressor));
+      tinfl_init(decompressor);
+    }
+    if (!file->seek(start)) return error = fail(REASON_READ, "Cannot go to byte " + std::to_string(start));
+    return REASON_NONE;
+  }
+
+  // Returns the next byte, or -1 at the end or if something failed: see "error"
+  int read() {
+    if (next == end && !refill()) return -1;
+    return *next++;
+  }
+
+private:
+  static const size_t INPUT_SIZE = 8 * 1024;
+
+  File *file = nullptr;
+  size_t left = 0;  // bytes of the file that are not read yet
+  bool compressed = false, finished = true;
+  uint8_t *input = nullptr, *window = nullptr;
+  const uint8_t *inputNext = nullptr, *inputEnd = nullptr;
+  tinfl_decompressor *decompressor = nullptr;
+  size_t windowPosition = 0;
+  const uint8_t *next = nullptr, *end = nullptr;  // bytes that are ready
+
+  bool readInput() {
+    size_t wanted = std::min(INPUT_SIZE, left);
+    size_t n = file->read(input, wanted);
+    if (n == 0 || n > wanted) {
+      error = fail(REASON_READ, std::to_string(left) + " bytes cannot be read");
+      return false;
+    }
+    left -= n;
+    inputNext = input;
+    inputEnd = input + n;
+    return true;
+  }
+
+  bool refill() {
+    if (error != REASON_NONE || finished) return false;
+    if (!compressed) {
+      finished = left == 0;
+      if (finished || !readInput()) return false;
+      next = inputNext;
+      end = inputEnd;
+      return true;
+    }
+    while (!finished) {
+      if (inputNext == inputEnd && left > 0 && !readInput()) return false;
+      size_t used = inputEnd - inputNext, written = TINFL_LZ_DICT_SIZE - windowPosition;
+      tinfl_status status = tinfl_decompress(decompressor, inputNext, &used, window, window + windowPosition, &written,
+                                             left > 0 ? TINFL_FLAG_HAS_MORE_INPUT : 0);
+      inputNext += used;
+      next = window + windowPosition;
+      end = next + written;
+      windowPosition = (windowPosition + written) % TINFL_LZ_DICT_SIZE;
+      finished = status == TINFL_STATUS_DONE;
+      if (status < TINFL_STATUS_DONE || (status == TINFL_STATUS_NEEDS_MORE_INPUT && left == 0)) {
+        error = fail(REASON_DAMAGED, "Decompression, code " + std::to_string((int)status));
+        return false;
+      }
+      if (written > 0) return true;
+    }
+    return false;
+  }
+};
+
+// Reads the words of a text, or of a web page without its tags
+class TextStream {
+public:
+  static const size_t MAX_WORD = 100;  // bytes; the screen cannot show more
+  ByteStream bytes;
+
+  // To call once "bytes" is open
+  void begin(bool isWebPage) {
+    isHtml = isWebPage;
+    byteCount = characterCount = 0;
+    encoding = UTF_8;
+    int first = peekByte(0), second = peekByte(1);
+    if (first == 0xFF && second == 0xFE) encoding = UTF_16_LITTLE;
+    if (first == 0xFE && second == 0xFF) encoding = UTF_16_BIG;
+  }
+
+  // Finds the next group of characters without spaces. Returns false at the end.
+  bool readToken(std::string &token) {
+    token.clear();
+    uint8_t text[4];
+    size_t length;
+    while (nextText(text, &length)) {
+      bool separator = length > 0 && text[length - 1] == ' ';  // always the last character
+      if (separator) length--;
+      if (token.size() + length <= MAX_WORD) token.append((const char *)text, length);
+      if (separator && !token.empty()) return true;
+    }
+    return !token.empty();
+  }
+
+private:
+  static const uint32_t END = 0xFFFFFFFF;
+  static const int AHEAD = 16;  // characters that can be examined in advance
+
+  enum { UTF_8, UTF_16_LITTLE, UTF_16_BIG } encoding = UTF_8;
+  bool isHtml = false;
+  int waitingBytes[4];
+  int byteCount = 0;
+  uint32_t characters[AHEAD];  // circular
+  int firstCharacter = 0, characterCount = 0;
+
+  int peekByte(int i) {
+    while (byteCount <= i) waitingBytes[byteCount++] = bytes.read();
+    return waitingBytes[i];
+  }
+
+  void skipBytes(int count) {
+    byteCount -= count;
+    for (int i = 0; i < byteCount; i++) waitingBytes[i] = waitingBytes[i + count];
+  }
+
+  uint32_t peekUnit(int i) {
+    int a = peekByte(i), b = peekByte(i + 1);
+    if (a < 0 || b < 0) return END;
+    return encoding == UTF_16_LITTLE ? a | b << 8 : a << 8 | b;
+  }
+
+  uint32_t decodeCharacter() {
+    if (encoding != UTF_8) {
+      uint32_t c = peekUnit(0);
+      if (c == END) return END;
+      if (c >= 0xD800 && c < 0xDC00) {  // character made of two units
+        uint32_t second = peekUnit(2);
+        if (second >= 0xDC00 && second < 0xE000) {
+          skipBytes(4);
+          return 0x10000 + ((c - 0xD800) << 10) + (second - 0xDC00);
+        }
+      }
+      skipBytes(2);
+      return c >= 0xD800 && c < 0xE000 ? '?' : c;
+    }
+
+    int first = peekByte(0);
+    if (first < 0) return END;
+    if (first >= 0x80) {
+      uint8_t in[4];
+      int available = 0;
+      while (available < 4 && peekByte(available) >= 0) {
+        in[available] = peekByte(available);
+        available++;
+      }
+      uint32_t c;
+      size_t length = readUtf8(in, in + available, &c);
+      if (length) {
+        skipBytes(length);
+        return c;
+      }
+    }
+    skipBytes(1);
+    // What is not valid in UTF-8 comes from Windows-1252 (old Western European files)
+    return first >= 0x80 && first < 0xA0 ? WINDOWS_1252[first - 0x80] : first;
+  }
+
+  uint32_t peek(int i = 0) {
+    while (characterCount <= i) {
+      characters[(firstCharacter + characterCount) % AHEAD] = decodeCharacter();
+      characterCount++;
+    }
+    return characters[(firstCharacter + i) % AHEAD];
+  }
+
+  uint32_t take() {
+    uint32_t c = peek();
+    firstCharacter = (firstCharacter + 1) % AHEAD;
+    characterCount--;
+    return c;
+  }
+
+  void skip(int count) {
+    while (count-- > 0) take();
+  }
+
+  // "wanted" is in lowercase, and has at most AHEAD characters
+  bool startsWith(const char *wanted) {
+    for (int i = 0; wanted[i]; i++) {
+      uint32_t c = peek(i);
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      if (c != (uint8_t)wanted[i]) return false;
+    }
+    return true;
+  }
+
+  void skipAfter(const char *wanted) {
+    while (peek() != END && !startsWith(wanted)) take();
+    if (peek() != END) skip(strlen(wanted));
+  }
+
+  // Skips a tag, and what it contains if that must not be shown. Returns true if it separates words.
+  bool skipTag() {
+    take();
+    bool closing = peek() == '/';
+    if (closing) take();
+    std::string name;
+    for (uint32_t c = peek(); c != END && c != '/' && c != '>' && c > ' '; c = peek()) {
+      if (c == ':') name.clear();
+      else if (name.size() < 32) name += c < 0x80 ? tolower(c) : '?';
+      take();
+    }
+    uint32_t quote = 0, last = 0;
+    while (peek() != END) {  // a value can contain ">"
+      uint32_t c = take();
+      if (quote) {
+        if (c == quote) quote = 0;
+      } else if (c == '"' || c == '\'') {
+        quote = c;
+      } else if (c == '>') {
+        break;
+      }
+      last = c;
+    }
+    bool hidden = name == "head" || name == "script" || name == "style" || name == "svg";
+    if (hidden && !closing && last != '/') {
+      skipAfter(("</" + name).c_str());
+      skipAfter(">");
+    }
+    return !isInlineTag(name);
+  }
+
+  // Gives the next character in a simple form: 0 to 4 bytes, where only the last one can be a space
+  bool nextText(uint8_t *out, size_t *length) {
+    uint32_t c = peek();
+    if (c == END) return false;
+    if (isHtml && c == '<') {
+      *length = 0;
+      if (startsWith("<!--")) skipAfter("-->");
+      else if (startsWith("<?")) skipAfter("?>");
+      else if (startsWith("<![cdata[")) skip(9);
+      else if (skipTag()) out[(*length)++] = ' ';
+      return true;
+    }
+    if (isHtml && c == '&') {
+      char entity[13];
+      int size = 0;
+      for (; size < 13 && peek(size) < 0x80; size++) entity[size] = peek(size);
+      size_t used = readEntity(entity, entity + size, &c);
+      skip(used ? used : 1);
+    } else {
+      take();
+    }
+    *length = writeSimplified(out, c);
+    return true;
+  }
+};
 
 // ---------- Book ----------
 
@@ -370,11 +615,15 @@ public:
   Reason open(File &bookFile, bool isEpub) {
     file = &bookFile;
     if (isEpub) return openEpub();
-    Reason reason = readFile(0, file->size(), text);
-    if (reason != REASON_NONE) return reason;
-    reason = prepareText(false);
+
+    // The whole text is read once to count its chapters
+    chapterCount = 1;
+    Reason reason = openText();
+    std::string token;
+    while (reason == REASON_NONE && text.readToken(token)) chapterCount += token == PAGE_MARK;
+    if (reason == REASON_NONE) reason = text.bytes.error;
+    if (reason == REASON_NONE) reason = openText();
     chapter = 1;
-    chapterCount = 1 + countPageMarks();
     return reason;
   }
 
@@ -393,20 +642,22 @@ public:
         if (!result.empty()) result += ' ';
         result += token;
         if (isOpening(token) && result.size() <= 8) continue;
-        size_t before = position;
-        while (readToken(token) && isClosing(token) && result.size() < MAX_WORD) {
+        while (readToken(token)) {
+          if (!isClosing(token) || result.size() >= TextStream::MAX_WORD) {
+            waiting.swap(token);  // it belongs to the next word
+            break;
+          }
           result += ' ';
           result += token;
-          before = position;
         }
-        position = before;  // the last one belongs to the next word
         return true;
       }
       if (!result.empty()) return true;
-      if (chapter >= chapters.size()) return false;
-      error = readZip(chapters[chapter++], text);
-      if (error == REASON_NONE) error = prepareText(true);
+      error = text.bytes.error;
+      if (error != REASON_NONE || chapter >= chapters.size()) return false;
+      error = openInZip(chapters[chapter++], text.bytes);
       if (error != REASON_NONE) return false;
+      text.begin(true);
     }
   }
 
@@ -418,12 +669,10 @@ public:
 
 private:
   static constexpr const char *PAGE_MARK = "<New_Page>";
-  static const size_t MAX_WORD = 100;  // bytes; the screen cannot show more
-  static const size_t CHUNK = 16 * 1024;
 
   File *file = nullptr;
-  Buffer text;          // the text file, or the current chapter
-  size_t position = 0;  // in the text
+  TextStream text;      // the text file, or the current chapter
+  std::string waiting;  // token to read again, if any
   Buffer directory;     // list of the files inside the ZIP
   std::vector<std::string> chapters;  // names of the files inside the ZIP, in reading order
   size_t chapter = 0;   // number of the current one, which is also the position of the next one in the list
@@ -431,31 +680,17 @@ private:
 
   // ----- Words -----
 
-  Reason prepareText(bool isHtml) {
-    position = 0;
-    if (!convertToUtf8(text)) return memoryFailure(text.size);
-    simplifyText(text, isHtml);
-    return REASON_NONE;
-  }
-
-  // Counts the page marks of a text file, once it is simplified: only spaces separate the words
-  size_t countPageMarks() const {
-    const char *data = (const char *)text.data, *end = data + text.size;
-    const size_t length = strlen(PAGE_MARK);
-    size_t count = 0;
-    for (const char *in = data; (in = findText(in, end, PAGE_MARK)) < end; in += length) {
-      if ((in == data || in[-1] == ' ') && (in + length == end || in[length] == ' ')) count++;
-    }
-    return count;
+  Reason openText() {
+    Reason reason = text.bytes.open(*file, 0, file->size(), false);
+    if (reason == REASON_NONE) text.begin(false);
+    return reason;
   }
 
   bool readToken(std::string &token) {
-    const char *data = (const char *)text.data;
-    while (position < text.size && data[position] == ' ') position++;
-    size_t start = position;
-    while (position < text.size && data[position] != ' ') position++;
-    token.assign(data + start, std::min(position - start, MAX_WORD));
-    return position > start;
+    if (waiting.empty()) return text.readToken(token);
+    token.swap(waiting);
+    waiting.clear();
+    return true;
   }
 
   static bool isOpening(const std::string &token) {
@@ -476,32 +711,20 @@ private:
 
   // ----- Files -----
 
-  static Reason fail(Reason reason, const std::string &details) {
-    errorDetails = details.c_str();
-    return reason;
-  }
-
-  static Reason memoryFailure(size_t size) {
-    return fail(REASON_MEMORY, "Needs " + std::to_string(size / 1024) + " KB (is PSRAM enabled?)");
-  }
-
   Reason readFile(size_t start, size_t size, Buffer &out) {
+    ByteStream bytes;
+    Reason reason = bytes.open(*file, start, size, false);
+    return reason == REASON_NONE ? readAll(bytes, size, out) : reason;
+  }
+
+  static Reason readAll(ByteStream &bytes, size_t size, Buffer &out) {
     if (!out.allocate(size)) return memoryFailure(size);
-    // The SD card is much faster with this kind of memory
-    uint8_t *chunk = (uint8_t *)heap_caps_malloc(CHUNK, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    if (!chunk) return memoryFailure(CHUNK);
-    size_t done = 0;
-    if (file->seek(start)) {
-      while (done < size) {
-        size_t n = file->read(chunk, std::min(CHUNK, size - done));
-        if (n == 0 || n > CHUNK) break;
-        memcpy(out.data + done, chunk, n);
-        done += n;
-      }
+    for (size_t i = 0; i < size; i++) {
+      int byte = bytes.read();
+      if (byte < 0) return bytes.error != REASON_NONE ? bytes.error : fail(REASON_DAMAGED, "Ends after " + std::to_string(i) + " bytes");
+      out.data[i] = byte;
     }
-    heap_caps_free(chunk);
-    if (done == size) return REASON_NONE;
-    return fail(REASON_READ, "Read " + std::to_string(done) + " of " + std::to_string(size) + " bytes");
+    return REASON_NONE;
   }
 
   // ----- ZIP -----
@@ -514,16 +737,19 @@ private:
     const size_t RECORD = 22;
     size_t fileSize = file->size();
     if (fileSize < RECORD) return fail(REASON_NOT_EPUB, std::to_string(fileSize) + " bytes");
-    size_t tailSize = std::min(fileSize, RECORD + 65535);
-    Buffer tail;
-    Reason reason = readFile(fileSize - tailSize, tailSize, tail);
-    if (reason != REASON_NONE) return reason;
-    for (size_t i = tailSize - RECORD + 1; i-- > 0;) {
-      const uint8_t *record = tail.data + i;
-      if (memcmp(record, "PK\5\6", 4)) continue;
-      size_t size = number32(record + 12), start = number32(record + 16);
-      if (start > fileSize || size > fileSize - start) continue;
-      return readFile(start, size, directory);
+    for (size_t comment : {1000, 65535}) {  // the longest one is almost never needed
+      size_t tailSize = std::min(fileSize, RECORD + comment);
+      Buffer tail;
+      Reason reason = readFile(fileSize - tailSize, tailSize, tail);
+      if (reason != REASON_NONE) return reason;
+      for (size_t i = tailSize - RECORD + 1; i-- > 0;) {
+        const uint8_t *record = tail.data + i;
+        if (memcmp(record, "PK\5\6", 4)) continue;
+        size_t size = number32(record + 12), start = number32(record + 16);
+        if (start > fileSize || size > fileSize - start) continue;
+        tail.clear();
+        return readFile(start, size, directory);
+      }
     }
     return fail(REASON_NOT_EPUB, "No ZIP directory");
   }
@@ -542,14 +768,20 @@ private:
     return nullptr;
   }
 
-  // Extracts a file of the ZIP
+  // Extracts a small file of the ZIP
   Reason readZip(const std::string &name, Buffer &out) {
     out.clear();
-    position = 0;
+    ByteStream bytes;
+    Reason reason = openInZip(name, bytes);
+    return reason == REASON_NONE ? readAll(bytes, number32(findInZip(name) + 24), out) : reason;
+  }
+
+  // Prepares the reading of a file of the ZIP
+  Reason openInZip(const std::string &name, ByteStream &bytes) {
     const uint8_t *entry = findInZip(name);
     if (!entry) return fail(REASON_DAMAGED, "Missing: " + name);
     int method = number16(entry + 10);
-    size_t packedSize = number32(entry + 20), size = number32(entry + 24), start = number32(entry + 42);
+    size_t packedSize = number32(entry + 20), start = number32(entry + 42);
     if (number16(entry + 8) & 1) return fail(REASON_PROTECTED, "Encrypted ZIP");
     if (method != 0 && method != 8) return fail(REASON_OTHER, "ZIP method " + std::to_string(method));
 
@@ -559,20 +791,7 @@ private:
     start += 30 + number16(header.data + 26) + number16(header.data + 28);
     size_t fileSize = file->size();
     if (memcmp(header.data, "PK\3\4", 4) || start > fileSize || packedSize > fileSize - start) return fail(REASON_DAMAGED, name);
-    if (method == 0) return readFile(start, packedSize, out);
-
-    Buffer packed;
-    reason = readFile(start, packedSize, packed);
-    if (reason != REASON_NONE) return reason;
-    if (!out.allocate(size)) return memoryFailure(size);
-    tinfl_decompressor *decompressor = (tinfl_decompressor *)heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_8BIT);
-    if (!decompressor) return memoryFailure(sizeof(tinfl_decompressor));
-    tinfl_init(decompressor);
-    size_t written = size;
-    tinfl_status status = tinfl_decompress(decompressor, packed.data, &packedSize, out.data, out.data, &written, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-    heap_caps_free(decompressor);
-    if (status == TINFL_STATUS_DONE && written == size) return REASON_NONE;
-    return fail(REASON_DAMAGED, name + ", code " + std::to_string((int)status));
+    return bytes.open(*file, start, packedSize, method == 8);
   }
 
   // ----- EPUB -----

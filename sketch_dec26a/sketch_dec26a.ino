@@ -1,7 +1,10 @@
-// RSVP e-reader for the Waveshare ESP32-S3-LCD-1.47B (172x320 screen, used in landscape)
+// RSVP e-reader for two Waveshare boards with a 172x320 screen, used in landscape (see board.h):
 //
-// Arduino IDE board: "Waveshare ESP32-S3-LCD-1.47"
-// Library          : U8g2 (only used for its fonts and drawing functions)
+// - ESP32-C6-Touch-LCD-1.47. Arduino IDE board: "ESP32C6 Dev Module", with these settings in the Tools menu:
+//   USB CDC On Boot "Enabled", Flash Size "8MB", Partition Scheme "8M with spiffs (3MB APP/1.5MB SPIFFS)"
+// - ESP32-S3-LCD-1.47B. Arduino IDE board: "Waveshare ESP32-S3-LCD-1.47"
+//
+// Library: U8g2 (only used for its fonts and drawing functions)
 //
 // BOOT button: 1 click = selection down, 2 clicks = open or apply the selected item, 3 clicks = back
 // While a video plays: 1 click = pause / resume, 3 clicks = back to the folder
@@ -12,29 +15,13 @@
 //         2 clicks = next progress bar, 3 clicks = back to the folder
 
 #include <Preferences.h>
-#include <SD_MMC.h>
 #include <U8g2lib.h>
 #include <algorithm>
 #include <vector>
-#include "driver/spi_master.h"
 #include "esp32-hal-periman.h"
-#include "esp_heap_caps.h"
-#include "esp_jpeg_common.h"
-#include "esp_jpeg_dec.h"
-#include "esp_lcd_panel_io.h"
-#include "esp_lcd_panel_ops.h"
-#include "esp_lcd_panel_vendor.h"
+#include "board.h"
 #include "book_reader.h"
 #include "image_decoder.h"
-
-// Screen pins
-const int LCD_MOSI = 45, LCD_SCLK = 40, LCD_CS = 42, LCD_DC = 41, LCD_RES = 39;
-const int LCD_BL = 46;  // 46 on the 1.47B, but 48 on the 1.47 without "B"
-
-// SD card pins (FAT32 card)
-const int SD_CLK = 14, SD_CMD = 15, SD_D0 = 16, SD_D1 = 18, SD_D2 = 17, SD_D3 = 21;
-
-const int BUTTON = 0;  // BOOT
 
 const int WIDTH = 320;
 const int HEIGHT = 172;
@@ -48,7 +35,6 @@ const int MAX_CLICKS = 3;
 
 // Videos
 const int VIDEO_FPS = 20;  // must match the fps= value given to ffmpeg, as .mjpeg files don't contain it
-const size_t VIDEO_BUFFER_SIZE = 512 * 1024;  // in PSRAM; largest frame accepted
 const size_t VIDEO_CHUNK_SIZE = 16 * 1024;    // read from the SD card at once
 struct FrameReader;  // defined below; the Arduino IDE needs its name before the first function
 
@@ -65,7 +51,6 @@ int progressBar = 0;  // 0 = none
 int bookChapter = 0, bookChapterCount = 0;  // of the word on the screen
 
 // Battery: a 3.7 V lithium cell. Its voltage is divided by 3 (200K and 100K resistors) before the pin.
-const int BATTERY_PIN = 1;
 const int BATTERY_DIVIDER = 3;
 const int BATTERY_MIN_MV = 2500, BATTERY_MAX_MV = 4500;  // no working lithium cell is outside of this range
 const uint32_t BATTERY_PERIOD_MS = 5000;  // between two measurements
@@ -319,11 +304,11 @@ void initScreen() {
   spi_bus_config_t bus = {};
   bus.sclk_io_num = LCD_SCLK;
   bus.mosi_io_num = LCD_MOSI;
-  bus.miso_io_num = -1;
+  bus.miso_io_num = LCD_MISO;
   bus.quadwp_io_num = -1;
   bus.quadhd_io_num = -1;
   bus.max_transfer_sz = SCREEN_SIZE;
-  ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO));
+  ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &bus, SPI_DMA_CH_AUTO));
 
   esp_lcd_panel_io_spi_config_t io = {};
   io.cs_gpio_num = (gpio_num_t)LCD_CS;
@@ -333,7 +318,7 @@ void initScreen() {
   io.trans_queue_depth = 10;
   io.lcd_cmd_bits = 8;
   io.lcd_param_bits = 8;
-  ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI2_HOST, &io, &panelIo));
+  ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io, &panelIo));
 
   esp_lcd_panel_dev_config_t cfg = {};
   cfg.reset_gpio_num = (gpio_num_t)LCD_RES;
@@ -342,7 +327,7 @@ void initScreen() {
   ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panelIo, &cfg, &panel));
   ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
   delay(120);
-  ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+  initController(panelIo, panel);
   ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, true));
   ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel, true));  // landscape
   applyRotation();
@@ -523,6 +508,7 @@ void showError(const String &path, Reason reason) {
 
 // Decodes one image of a video into "pixels". Returns REASON_NONE if it worked.
 Reason decodeFrame(uint8_t *data, size_t size, int *w, int *h) {
+#if USE_ESP_JPEG
   jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
   config.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;  // byte order expected by the screen
   jpeg_dec_handle_t decoder = nullptr;
@@ -549,6 +535,23 @@ Reason decodeFrame(uint8_t *data, size_t size, int *w, int *h) {
   *w = info.width;
   *h = info.height;
   return reason;
+#else
+  static JpegDecoder decoder;
+  decoder.begin(data, size);
+  Reason reason = decoder.readHeader();
+  if (reason == REASON_NONE && (decoder.info.width > WIDTH || decoder.info.height > HEIGHT)) reason = REASON_VIDEO_SIZE;
+  if (reason == REASON_NONE) {
+    uint16_t *out = pixels;
+    const int width = decoder.info.width;
+    reason = decoder.decode(false, [&](const uint8_t *rgb) {
+      for (int x = 0; x < width; x++, rgb += 3) *out++ = toRgb565(rgb[0], rgb[1], rgb[2]);
+    });
+  }
+  if (reason != REASON_NONE) errorDetails = describeFile(decoder.info, data, size) + ". Step: " + decoder.step;
+  *w = decoder.info.width;
+  *h = decoder.info.height;
+  return reason;
+#endif
 }
 
 // An MJPEG file is a series of JPEGs, each one starting with FF D8 and ending with FF D9
@@ -632,8 +635,8 @@ Reason playFrames(FrameReader &reader) {
 
 void playVideo(const String &path) {
   FrameReader reader;
-  reader.file = SD_MMC.open(path);
-  reader.buffer = (uint8_t *)heap_caps_malloc(VIDEO_BUFFER_SIZE, MALLOC_CAP_SPIRAM);
+  reader.file = card.open(path);
+  reader.buffer = (uint8_t *)heap_caps_malloc(VIDEO_BUFFER_SIZE, BIG_MEMORY);
   reader.chunk = (uint8_t *)heap_caps_malloc(VIDEO_CHUNK_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
 
   Reason reason;
@@ -641,7 +644,7 @@ void playVideo(const String &path) {
     errorDetails = "Cannot open the file";
     reason = REASON_READ;
   } else if (!reader.buffer || !reader.chunk) {
-    errorDetails = String("Free memory: ") + ESP.getFreePsram() / 1024 + " KB (is PSRAM enabled?)";
+    errorDetails = String("Free memory: ") + heap_caps_get_free_size(BIG_MEMORY) / 1024 + " KB" + MEMORY_HINT;
     reason = REASON_MEMORY;
   } else {
     reason = playFrames(reader);
@@ -665,7 +668,7 @@ void showImage(const String &path) {
   drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].loading, "");
 
   std::fill(pixels, pixels + WIDTH * HEIGHT, 0);  // black around the image
-  File file = SD_MMC.open(path);
+  File file = card.open(path);
   Reason reason = decodeImage(file, pixels, WIDTH, HEIGHT);
   if (reason != REASON_NONE) {
     showError(path, reason);
@@ -815,7 +818,7 @@ uint32_t wordDuration(const std::string &word) {
 void readBook(const String &path) {
   drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].loading, "");
 
-  File file = SD_MMC.open(path);
+  File file = card.open(path);
   if (!file) {
     errorDetails = "Cannot open the file";
     showError(path, REASON_READ);
@@ -856,18 +859,12 @@ void readBook(const String &path) {
 
 // ---------- SD card ----------
 
-// Mounts the card again each time, so that it can be changed while the reader is on
-void mountCard() {
-  SD_MMC.end();
-  if (!SD_MMC.begin("/sdcard")) Serial.println("Cannot read the SD card");
-}
-
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
 // The entry called "selectedName" is selected if there is one, otherwise the first entry.
 void openFolder(const String &path, const String &selectedName) {
   entries.clear();
   currentFolder = path;
-  File folder = SD_MMC.open(path);
+  File folder = card.open(path);
   folderReadable = folder && folder.isDirectory();
   if (folderReadable) {
     bool isFolder = false;
@@ -1027,7 +1024,7 @@ void onTripleClick() {
 void setup() {
   Serial.begin(115200);
   pinMode(BUTTON, INPUT_PULLUP);
-  if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0, SD_D1, SD_D2, SD_D3)) Serial.println("Wrong SD card pins");
+  prepareCard();
   loadSettings();
   initScreen();
   drawMenu();

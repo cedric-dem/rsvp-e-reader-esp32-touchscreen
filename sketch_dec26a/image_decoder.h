@@ -6,102 +6,21 @@
 
 #include <FS.h>
 #include <algorithm>
+#include <memory>
 #include <vector>
 #include "esp_heap_caps.h"
+#include "board.h"
+#include "jpeg_info.h"
+#include "reason.h"
+#if USE_ESP_JPEG
 #include "esp_jpeg_common.h"
 #include "esp_jpeg_dec.h"
-#include "reason.h"
+#else
+#include "jpeg_decoder.h"
+#endif
 
-// What the header of a JPEG says
-struct JpegInfo {
-  size_t position = 0;  // of the header in the file; 0 if there is none
-  int type = 0;         // 0xC0 or 0xC1: baseline, 0xC2: progressive
-  int bits = 0, width = 0, height = 0, channels = 0;
-  int samplingX[4] = {}, samplingY[4] = {};
-};
-
-inline JpegInfo readJpegInfo(const uint8_t *data, size_t size) {
-  JpegInfo info;
-  if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) return info;
-  size_t i = 2;
-  while (i + 9 < size && data[i] == 0xFF) {
-    int marker = data[i + 1];
-    if (marker == 0xFF) {  // padding
-      i++;
-      continue;
-    }
-    if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
-      info.position = i;
-      info.type = marker;
-      info.bits = data[i + 4];
-      info.height = data[i + 5] << 8 | data[i + 6];
-      info.width = data[i + 7] << 8 | data[i + 8];
-      info.channels = data[i + 9];
-      for (int c = 0; c < info.channels && c < 4 && i + 11 + c * 3 < size; c++) {
-        info.samplingX[c] = data[i + 11 + c * 3] >> 4;
-        info.samplingY[c] = data[i + 11 + c * 3] & 15;
-      }
-      break;
-    }
-    i += 2 + (data[i + 2] << 8 | data[i + 3]);
-  }
-  return info;
-}
-
-// How the colors are stored, such as "4:2:0"
-inline String layoutName(const JpegInfo &info) {
-  if (info.channels == 1) return "gray";
-  if (info.channels == 4) return "4 channels";
-  if (info.samplingX[1] == 1 && info.samplingY[1] == 1 && info.samplingX[2] == 1 && info.samplingY[2] == 1) {
-    switch (info.samplingX[0] * 10 + info.samplingY[0]) {
-      case 11: return "4:4:4";
-      case 21: return "4:2:2";
-      case 22: return "4:2:0";
-      case 12: return "4:4:0";
-      case 41: return "4:1:1";
-    }
-  }
-  String name = "layout";
-  for (int c = 0; c < info.channels && c < 4; c++) name += String(" ") + info.samplingX[c] + "x" + info.samplingY[c];
-  return name;
-}
-
-inline bool layoutSupported(const JpegInfo &info) {
-  String name = layoutName(info);
-  return name == "gray" || name == "4:4:4" || name == "4:2:2" || name == "4:2:0";
-}
-
-// Describes the content of a file, such as "4000x3000, baseline, 4:2:0, 8 bits"
-inline String describeFile(const uint8_t *data, size_t size) {
-  JpegInfo info = readJpegInfo(data, size);
-  if (info.position) {
-    String type = info.type == 0xC2 ? String("progressive") : info.type <= 0xC1 ? String("baseline") : "type " + String(info.type, HEX);
-    return String(info.width) + "x" + info.height + ", " + type + ", " + layoutName(info) + ", " + info.bits + " bits";
-  }
-  if (size < 12) return String(size) + " bytes";
-  if (data[0] == 0xFF && data[1] == 0xD8) return "JPEG without image header";
-  if (!memcmp(data, "\x89PNG", 4)) return "content: PNG";
-  if (!memcmp(data, "GIF8", 4)) return "content: GIF";
-  if (!memcmp(data, "BM", 2)) return "content: BMP";
-  if (!memcmp(data + 8, "WEBP", 4)) return "content: WebP";
-  if (!memcmp(data + 4, "ftyp", 4)) return "content: HEIC, AVIF or MP4";
-  char start[32];
-  snprintf(start, sizeof(start), "starts with %02X %02X %02X %02X", data[0], data[1], data[2], data[3]);
-  return start;
-}
-
-// Finds the reason of a failure of the JPEG decoder, and fills errorDetails
-inline Reason jpegFailure(const uint8_t *data, size_t size, const char *step, int code) {
-  JpegInfo info = readJpegInfo(data, size);
-  errorDetails = describeFile(data, size) + ". Step: " + step + ", code " + code;
-  if (size < 2 || data[0] != 0xFF || data[1] != 0xD8) return REASON_NOT_JPEG;
-  if (!info.position) return REASON_DAMAGED;
-  if (info.type == 0xC2) return REASON_PROGRESSIVE;
-  if (info.channels == 4) return REASON_CMYK;
-  if (code == JPEG_ERR_UNSUPPORT_FMT || code == JPEG_ERR_UNSUPPORT_STD) return layoutSupported(info) ? REASON_OTHER : REASON_LAYOUT;
-  if (code == JPEG_ERR_NO_MEM) return REASON_MEMORY;
-  if (code == JPEG_ERR_FAIL || code == JPEG_ERR_NO_MORE_DATA || code == JPEG_ERR_BAD_DATA) return REASON_DAMAGED;
-  return REASON_OTHER;
+inline uint16_t toRgb565(uint32_t r, uint32_t g, uint32_t b) {
+  return __builtin_bswap16(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 }
 
 // Receives the rows of an image one by one, and writes the averaged pixels to the output
@@ -160,7 +79,7 @@ private:
     uint16_t *out = output + ((outputHeight - height) / 2 + outRow) * outputWidth + (outputWidth - width) / 2;
     for (uint32_t x = 0; x < width; x++) {
       uint32_t r = sums[x * 3] / counts[x], g = sums[x * 3 + 1] / counts[x], b = sums[x * 3 + 2] / counts[x];
-      out[x] = __builtin_bswap16(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+      out[x] = toRgb565(r, g, b);
     }
     outRow++;
     std::fill(sums.begin(), sums.end(), 0);
@@ -174,6 +93,55 @@ private:
   uint32_t row = 0, rowPosition = 0, outRow = 0;
   std::vector<uint32_t> sums, counts;
 };
+
+#if USE_ESP_JPEG
+
+inline JpegInfo readJpegInfo(const uint8_t *data, size_t size) {
+  JpegInfo info;
+  if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) return info;
+  size_t i = 2;
+  while (i + 9 < size && data[i] == 0xFF) {
+    int marker = data[i + 1];
+    if (marker == 0xFF) {  // padding
+      i++;
+      continue;
+    }
+    if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+      info.position = i;
+      info.type = marker;
+      info.bits = data[i + 4];
+      info.height = data[i + 5] << 8 | data[i + 6];
+      info.width = data[i + 7] << 8 | data[i + 8];
+      info.channels = data[i + 9];
+      for (int c = 0; c < info.channels && c < 4 && i + 11 + c * 3 < size; c++) {
+        info.samplingX[c] = data[i + 11 + c * 3] >> 4;
+        info.samplingY[c] = data[i + 11 + c * 3] & 15;
+      }
+      break;
+    }
+    i += 2 + (data[i + 2] << 8 | data[i + 3]);
+  }
+  return info;
+}
+
+inline bool layoutSupported(const JpegInfo &info) {
+  String name = layoutName(info);
+  return name == "gray" || name == "4:4:4" || name == "4:2:2" || name == "4:2:0";
+}
+
+// Finds the reason of a failure of the JPEG decoder, and fills errorDetails
+inline Reason jpegFailure(const uint8_t *data, size_t size, const char *step, int code) {
+  JpegInfo info = readJpegInfo(data, size);
+  errorDetails = describeFile(info, data, size) + ". Step: " + step + ", code " + code;
+  if (size < 2 || data[0] != 0xFF || data[1] != 0xD8) return REASON_NOT_JPEG;
+  if (!info.position) return REASON_DAMAGED;
+  if (info.type == 0xC2) return REASON_PROGRESSIVE;
+  if (info.channels == 4) return REASON_CMYK;
+  if (code == JPEG_ERR_UNSUPPORT_FMT || code == JPEG_ERR_UNSUPPORT_STD) return layoutSupported(info) ? REASON_OTHER : REASON_LAYOUT;
+  if (code == JPEG_ERR_NO_MEM) return REASON_MEMORY;
+  if (code == JPEG_ERR_FAIL || code == JPEG_ERR_NO_MORE_DATA || code == JPEG_ERR_BAD_DATA) return REASON_DAMAGED;
+  return REASON_OTHER;
+}
 
 // Decodes a 4:4:0 image, a layout that the decoder does not know.
 // Its blocks of 8x8 pixels are stored in the same order as in a 4:2:2 image: 2 of brightness, 1 of blue, 1 of red.
@@ -362,3 +330,43 @@ inline Reason decodeImage(File &file, uint16_t *output, int outputWidth, int out
   heap_caps_free(chunk);
   return result;
 }
+
+#else
+
+// Returns REASON_NONE if it worked. The file is decoded while it is read, as it can be larger than the memory.
+inline Reason decodeImage(File &file, uint16_t *output, int outputWidth, int outputHeight) {
+  const size_t CHUNK_SIZE = 16 * 1024;
+  size_t size = file ? file.size() : 0;
+  if (size == 0) {
+    errorDetails = file ? "The file is empty (0 bytes)" : "Cannot open the file";
+    return REASON_READ;
+  }
+  uint8_t start[12] = {};
+  size_t startSize = file.read(start, sizeof(start));
+  uint8_t *chunk = (uint8_t *)heap_caps_malloc(CHUNK_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  std::unique_ptr<JpegDecoder> decoder(new (std::nothrow) JpegDecoder);
+  Reason result;
+  if (startSize == 0 || !file.seek(0)) {
+    errorDetails = String("Read 0 of ") + size + " bytes";
+    result = REASON_READ;
+  } else if (!chunk || !decoder) {
+    errorDetails = String("Free memory: ") + ESP.getFreeHeap() / 1024 + " KB";
+    result = REASON_MEMORY;
+  } else {
+    decoder->begin(file, chunk, CHUNK_SIZE);
+    result = decoder->readHeader();
+    const int width = decoder->info.width, height = decoder->info.height;
+    if (result == REASON_NONE) {
+      // Large images are first shrunk by the decoder, which is faster and takes less memory
+      bool eighth = width >= outputWidth * 8 || height >= outputHeight * 8;
+      ImageScaler scaler(output, outputWidth, outputHeight);
+      scaler.begin(eighth ? (width + 7) / 8 : width, eighth ? (height + 7) / 8 : height, width, height);
+      result = decoder->decode(eighth, [&](const uint8_t *rgb) { scaler.addRow(rgb); });
+    }
+    if (result != REASON_NONE) errorDetails = describeFile(decoder->info, start, startSize) + ". Step: " + decoder->step;
+  }
+  heap_caps_free(chunk);
+  return result;
+}
+
+#endif
