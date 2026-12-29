@@ -1,9 +1,10 @@
-// Waveshare ESP32-C6-Touch-LCD-1.47: pins, screen controller and SD card.
+// Waveshare ESP32-C6-Touch-LCD-1.47: pins, screen controller, touch screen and SD card.
 // The version without "Touch" has other pins and another screen controller.
 #pragma once
 
 #include <Arduino.h>
 #include <FS.h>
+#include <Wire.h>
 #include <vfs_api.h>
 #include "driver/sdspi_host.h"
 #include "driver/spi_master.h"
@@ -23,7 +24,8 @@ const spi_host_device_t LCD_HOST = SPI2_HOST;
 const int LCD_MOSI = 2, LCD_SCLK = 1, LCD_MISO = 3, LCD_CS = 14, LCD_DC = 15, LCD_RES = 22;
 const int LCD_BL = 23;
 const int SD_CS = 4;
-const int BUTTON = 9;       // BOOT
+const int TOUCH_SDA = 18, TOUCH_SCL = 19, TOUCH_RES = 20, TOUCH_INT = 21;
+const uint8_t TOUCH_ADDRESS = 0x63;
 const int BATTERY_PIN = 0;
 
 inline VFSImpl *const cardFiles = new VFSImpl();
@@ -102,4 +104,47 @@ inline void initController(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t)
   for (const Command &command : COMMANDS) {
     ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io, command.code, command.data, command.size));
   }
+}
+
+// ---------- Touch screen (AXS5106L) ----------
+
+inline TaskHandle_t touchTask = nullptr;  // the task that waits for the touches
+
+inline void IRAM_ATTR onTouchInterrupt() {
+  BaseType_t woken = pdFALSE;
+  vTaskNotifyGiveFromISR(touchTask, &woken);
+  portYIELD_FROM_ISR(woken);
+}
+
+// To call from the task that will use waitTouch()
+inline void initTouch() {
+  touchTask = xTaskGetCurrentTaskHandle();
+  pinMode(TOUCH_RES, OUTPUT);
+  digitalWrite(TOUCH_RES, LOW);
+  delay(200);
+  digitalWrite(TOUCH_RES, HIGH);
+  delay(300);
+  if (!Wire.begin(TOUCH_SDA, TOUCH_SCL, 400000)) Serial.println("Cannot start the touch screen");
+  Wire.setTimeOut(20);
+  pinMode(TOUCH_INT, INPUT_PULLUP);
+  attachInterrupt(TOUCH_INT, onTouchInterrupt, FALLING);
+}
+
+// The controller signals each new position. Returns false if there is none within "waitMs".
+inline bool waitTouch(uint32_t waitMs) {
+  return ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(waitMs)) > 0 || digitalRead(TOUCH_INT) == LOW;
+}
+
+// Reads the position of the first finger, in the axes of the touch panel. Returns false if nothing touches it.
+inline bool readTouch(int *x, int *y) {
+  uint8_t data[14];  // unused byte, number of fingers, then 6 bytes for each of 2 fingers
+  Wire.beginTransmission(TOUCH_ADDRESS);
+  Wire.write(0x01);
+  if (Wire.endTransmission() != 0) return false;
+  if (Wire.requestFrom(TOUCH_ADDRESS, sizeof(data)) != sizeof(data)) return false;
+  Wire.readBytes(data, sizeof(data));
+  if (data[1] == 0) return false;
+  *x = (data[2] & 0x0F) << 8 | data[3];
+  *y = (data[4] & 0x0F) << 8 | data[5];
+  return true;
 }

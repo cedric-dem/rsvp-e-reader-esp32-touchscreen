@@ -4,13 +4,13 @@
 //                    USB CDC On Boot "Enabled", Flash Size "8MB", Partition Scheme "8M with spiffs (3MB APP/1.5MB SPIFFS)"
 // Library          : U8g2 (only used for its fonts and drawing functions)
 //
-// BOOT button: 1 click = selection down, 2 clicks = open or apply the selected item, 3 clicks = back
-// While a video plays: 1 click = pause / resume, 3 clicks = back to the folder
+// Touch screen: swipe down = next item, swipe right = open or apply the selected item, swipe left = back
+// While a video plays: swipe down = pause / resume, swipe left = back to the folder
 //
 // Videos: .mjpeg or .mjpg files, 320x172 at most, no sound
-// Images: .jpg or .jpeg files, 2 clicks = back to the folder
+// Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
-//         2 clicks = next progress bar, 3 clicks = back to the folder
+//         swipe right = next progress bar, swipe left = back to the folder
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -25,11 +25,10 @@ const int WIDTH = 320;
 const int HEIGHT = 172;
 const size_t SCREEN_SIZE = WIDTH * HEIGHT * sizeof(uint16_t);
 
-// Clicks
-const uint32_t DEBOUNCE_MS = 25;
-const uint32_t CLICK_GAP_MS = 400;        // longest pause between two clicks of the same series
-const uint32_t CLICK_SERIES_MS = 5000;    // longest duration of a whole series
-const int MAX_CLICKS = 3;
+// Swipes
+enum Swipe { SWIPE_NONE, SWIPE_DOWN, SWIPE_RIGHT, SWIPE_LEFT };
+const int SWIPE_DISTANCE = 40;          // pixels the finger must move, about 4 mm
+const uint32_t TOUCH_RELEASE_MS = 150;  // without news from the touch screen, the finger is considered lifted
 
 // Videos
 const int VIDEO_FPS = 20;  // must match the fps= value given to ffmpeg, as .mjpeg files don't contain it
@@ -208,7 +207,7 @@ esp_lcd_panel_handle_t panel;
 uint16_t *pixels;  // what is sent to the screen
 uint8_t canvasBuffer[WIDTH * ((HEIGHT + 7) / 8)];  // what U8g2 draws, 1 bit per pixel
 u8g2_t canvas;
-QueueHandle_t clickQueue;  // finished series of clicks, filled by clickTask()
+QueueHandle_t swipeQueue;  // filled by swipeTask()
 
 // ---------- Settings ----------
 
@@ -498,10 +497,10 @@ void drawMessage(const String &title, const String &message, const String &detai
   sendPixels();
 }
 
-// Explains an error until a click. The details are in errorDetails.
+// Explains an error until a swipe. The details are in errorDetails.
 void showError(const String &path, Reason reason) {
   drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].reasons[reason], errorDetails);
-  while (nextClicks(1000) == 0) {}
+  while (nextSwipe(1000) == SWIPE_NONE) {}
 }
 
 // Decodes one image of a video into "pixels". Returns REASON_NONE if it worked.
@@ -560,7 +559,7 @@ struct FrameReader {
   }
 };
 
-// Plays the frames until the end of the video or 3 clicks.
+// Plays the frames until the end of the video or a swipe left.
 // Returns REASON_NONE, or the reason if nothing could be played.
 Reason playFrames(FrameReader &reader) {
   std::fill(pixels, pixels + WIDTH * HEIGHT, 0);
@@ -575,9 +574,9 @@ Reason playFrames(FrameReader &reader) {
   for (uint32_t frame = 0; reader.next(&data, &size); frame++) {
     int32_t late;
     while (true) {
-      int clicks = nextClicks(0);
-      if (clicks == 3) return REASON_NONE;
-      if (clicks == 1) {
+      Swipe swipe = nextSwipe(0);
+      if (swipe == SWIPE_LEFT) return REASON_NONE;
+      if (swipe == SWIPE_DOWN) {
         paused = !paused;
         if (paused) pausedAt = millis();
         else startTime += millis() - pausedAt;
@@ -632,7 +631,7 @@ bool isImage(String name) {
   return name.endsWith(".jpg") || name.endsWith(".jpeg");
 }
 
-// Shows an image until 2 clicks (or 3, which go back everywhere else)
+// Shows an image until a swipe left or right
 void showImage(const String &path) {
   drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].loading, "");
 
@@ -644,7 +643,10 @@ void showImage(const String &path) {
     return;
   }
   sendPixels();
-  while (nextClicks(1000) < 2) {}
+  while (true) {
+    Swipe swipe = nextSwipe(1000);
+    if (swipe == SWIPE_LEFT || swipe == SWIPE_RIGHT) return;
+  }
 }
 
 // ---------- Books ----------
@@ -783,7 +785,7 @@ uint32_t wordDuration(const std::string &word) {
   return 60000 * twentieths * halves / (WORDS_PER_MINUTE * 20 * 2);
 }
 
-// Shows a book word by word, until its end or 3 clicks
+// Shows a book word by word, until its end or a swipe left
 void readBook(const String &path) {
   drawMessage(path.substring(path.lastIndexOf('/') + 1), LANGUAGES[language].loading, "");
 
@@ -811,9 +813,9 @@ void readBook(const String &path) {
       found = book.nextWord(next);  // during the display, as a new chapter takes some time to load
       while (true) {
         uint32_t elapsed = millis() - start;
-        int clicks = nextClicks(elapsed < duration ? duration - elapsed : 0);
-        if (clicks == 3) return;
-        if (clicks == 2) {
+        Swipe swipe = nextSwipe(elapsed < duration ? duration - elapsed : 0);
+        if (swipe == SWIPE_LEFT) return;
+        if (swipe == SWIPE_RIGHT) {
           progressBar = (progressBar + 1) % PROGRESS_BAR_COUNT;
           drawWord(current);
         }
@@ -882,66 +884,62 @@ void openParentFolder() {
   openFolder(slash == 0 ? String("/") : currentFolder.substring(0, slash), name);
 }
 
-// ---------- Button ----------
+// ---------- Touch screen ----------
 
-// To call continuously. Returns the number of clicks (1 to 3) once a series is finished, 0 otherwise.
-// A series ends after CLICK_GAP_MS without a new click, or right away at the 3rd click.
-int readClicks(bool rawDown, uint32_t now) {
-  static bool lastRaw = false, down = false;
-  static uint32_t lastChange = 0, seriesStart = 0, lastRelease = 0;
-  static int clicks = 0;
+// To call with each position of the finger. Returns a swipe as soon as the finger has moved far enough,
+// then SWIPE_NONE until it is lifted: one gesture gives one swipe at most.
+Swipe readSwipe(bool touched, int x, int y) {
+  static bool tracking = false, finished = false;
+  static int startX = 0, startY = 0;
 
-  if (rawDown != lastRaw) {
-    lastRaw = rawDown;
-    lastChange = now;
+  if (!touched) {
+    tracking = false;
+    return SWIPE_NONE;
   }
-
-  if (rawDown != down && now - lastChange >= DEBOUNCE_MS) {
-    down = rawDown;
-    if (down) {
-      if (clicks == 0) seriesStart = now;
-    } else {
-      clicks++;
-      lastRelease = now;
-    }
+  if (!tracking) {
+    tracking = true;
+    finished = false;
+    startX = x;
+    startY = y;
   }
+  int dx = x - startX, dy = y - startY;
+  if (finished || max(abs(dx), abs(dy)) < SWIPE_DISTANCE) return SWIPE_NONE;
 
-  bool finished = clicks >= MAX_CLICKS
-                  || (!down && !rawDown && now - lastRelease >= CLICK_GAP_MS)
-                  || now - seriesStart >= CLICK_SERIES_MS;
-  if (clicks == 0 || !finished) return 0;
-
-  int result = clicks;
-  clicks = 0;
-  seriesStart = now;
-  return result;
+  finished = true;
+  if (abs(dx) > abs(dy)) return dx > 0 ? SWIPE_RIGHT : SWIPE_LEFT;
+  return dy > 0 ? SWIPE_DOWN : SWIPE_NONE;  // up does nothing
 }
 
-// Watches the button all the time, so that no click is missed while a video plays
-void clickTask(void *) {
+// Watches the touch screen all the time, so that no swipe is missed while a video plays
+void swipeTask(void *) {
+  initTouch();
   while (true) {
-    int clicks = readClicks(digitalRead(BUTTON) == LOW, millis());
-    if (clicks) xQueueSend(clickQueue, &clicks, 0);
-    delay(5);
+    int rawX = 0, rawY = 0;
+    bool touched = waitTouch(TOUCH_RELEASE_MS) && readTouch(&rawX, &rawY);
+    // The touch panel is in portrait and mirrored, the screen in landscape
+    int x = screenReversed ? rawY : WIDTH - 1 - rawY;
+    int y = screenReversed ? rawX : HEIGHT - 1 - rawX;
+    Swipe swipe = readSwipe(touched, x, y);
+    if (swipe != SWIPE_NONE) xQueueSend(swipeQueue, &swipe, 0);
   }
 }
 
-// Returns the number of clicks of the next series, or 0 if there is none within "waitMs"
-int nextClicks(uint32_t waitMs) {
-  int clicks = 0;
-  xQueueReceive(clickQueue, &clicks, pdMS_TO_TICKS(waitMs));
-  return clicks;
+// Returns the next swipe, or SWIPE_NONE if there is none within "waitMs"
+Swipe nextSwipe(uint32_t waitMs) {
+  Swipe swipe = SWIPE_NONE;
+  xQueueReceive(swipeQueue, &swipe, pdMS_TO_TICKS(waitMs));
+  return swipe;
 }
 
-// 1 click: selection down, back to the first item after the last one
-void onSingleClick() {
+// Swipe down: next item, back to the first item after the last one
+void onSwipeDown() {
   if (menu->count == 0) return;  // empty folder
   menu->selected = (menu->selected + 1) % menu->count;
   drawMenu();
 }
 
-// 2 clicks: open or apply the selected item
-void onDoubleClick() {
+// Swipe right: open or apply the selected item
+void onSwipeRight() {
   if (menu == &mainMenu && mainMenu.selected == MAIN_BROWSE) {
     mountCard();
     openFolder("/", "");
@@ -977,8 +975,8 @@ void onDoubleClick() {
   // TODO: Shutdown and the games do nothing for now
 }
 
-// 3 clicks: back to the parent folder, or to the main menu
-void onTripleClick() {
+// Swipe left: back to the parent folder, or to the main menu
+void onSwipeLeft() {
   if (menu == &mainMenu) return;
   if (menu == &browseMenu && folderReadable && currentFolder != "/") {
     openParentFolder();
@@ -992,7 +990,6 @@ void onTripleClick() {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(BUTTON, INPUT_PULLUP);
   prepareCard();
   loadSettings();
   initScreen();
@@ -1000,17 +997,18 @@ void setup() {
   ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
   applyBrightness();
 
-  clickQueue = xQueueCreate(8, sizeof(int));
-  if (!clickQueue || xTaskCreatePinnedToCore(clickTask, "clicks", 3072, nullptr, 2, nullptr, 0) != pdPASS) {
-    Serial.println("Cannot watch the button");
+  swipeQueue = xQueueCreate(8, sizeof(Swipe));
+  if (!swipeQueue || xTaskCreatePinnedToCore(swipeTask, "swipes", 4096, nullptr, 2, nullptr, 0) != pdPASS) {
+    Serial.println("Cannot watch the touch screen");
     abort();
   }
 }
 
 void loop() {
-  switch (nextClicks(100)) {
-    case 1: onSingleClick(); break;
-    case 2: onDoubleClick(); break;
-    case 3: onTripleClick(); break;
+  switch (nextSwipe(100)) {
+    case SWIPE_DOWN: onSwipeDown(); break;
+    case SWIPE_RIGHT: onSwipeRight(); break;
+    case SWIPE_LEFT: onSwipeLeft(); break;
+    default: break;
   }
 }
