@@ -11,6 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
+// Games : swipes to play, BOOT button = back to the menu. Only 2048 exists for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -19,6 +20,7 @@
 #include "esp32-hal-periman.h"
 #include "board.h"
 #include "book_reader.h"
+#include "game_2048.h"
 #include "image_decoder.h"
 
 const int WIDTH = 320;
@@ -85,6 +87,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
+const int GAME_2048 = 0;  // position in GAMES
 
 // Texts
 struct Language {
@@ -98,6 +101,7 @@ struct Language {
   const char *themeNames[THEME_COUNT];
   const char *noCard, *emptyFolder;
   const char *loading;
+  const char *score, *bestScore, *gameOver, *gameWon, *playAgain, *exitGame;
   const char *reasons[REASON_COUNT];
 };
 
@@ -108,6 +112,7 @@ const Language LANGUAGES[] = {
    {"Dark", "Light", "Matrix", "Pastel", "Sepia", "Red", "Blue", "Amber"},
    "No readable SD card. Insert a card formatted as FAT32 (not exFAT), then open this menu again.", "Empty folder",
    "Loading...",
+   "Score", "Best", "Game over", "You win!", "Swipe: new game", "BOOT: exit",
    {"The file cannot be read from the SD card. Is the card still in place?",
     "This is not a JPEG file, despite its name. Convert it to JPEG.",
     "Progressive JPEG: not supported. Save it again as a baseline JPEG.",
@@ -127,6 +132,7 @@ const Language LANGUAGES[] = {
    {"Sombre", "Clair", "Matrix", "Pastel", "Sépia", "Rouge", "Bleu", "Ambre"},
    "Carte SD illisible ou absente. Insérez une carte formatée en FAT32 (pas exFAT), puis rouvrez ce menu.", "Dossier vide",
    "Chargement...",
+   "Score", "Record", "Perdu !", "Gagné !", "Glisser : rejouer", "BOOT : quitter",
    {"Lecture du fichier impossible. La carte SD est-elle toujours en place ?",
     "Ce n'est pas un fichier JPEG, malgré son nom. Convertissez-le en JPEG.",
     "JPEG progressif : non géré. Réenregistrez-le en JPEG standard (baseline).",
@@ -146,6 +152,7 @@ const Language LANGUAGES[] = {
    {"Oscuro", "Claro", "Matrix", "Pastel", "Sepia", "Rojo", "Azul", "Ámbar"},
    "Tarjeta SD ausente o ilegible. Inserte una tarjeta en formato FAT32 (no exFAT) y vuelva a abrir este menú.", "Carpeta vacía",
    "Cargando...",
+   "Puntos", "Récord", "Fin del juego", "¡Has ganado!", "Deslizar: otra vez", "BOOT: salir",
    {"No se puede leer el archivo. ¿Sigue la tarjeta SD en su sitio?",
     "No es un archivo JPEG, a pesar de su nombre. Conviértalo a JPEG.",
     "JPEG progresivo: no compatible. Guárdelo de nuevo como JPEG estándar (baseline).",
@@ -828,6 +835,158 @@ void readBook(const String &path) {
   if (reason != REASON_NONE) showError(path, reason);
 }
 
+// ---------- Games ----------
+
+bool isBootPressed() {
+  return digitalRead(BOOT_BUTTON) == LOW;
+}
+
+// Color between two others: 0% = "from", 100% = "to"
+uint32_t mixColors(uint32_t from, uint32_t to, int percent) {
+  uint32_t result = 0;
+  for (int shift = 0; shift <= 16; shift += 8) {
+    int a = from >> shift & 0xFF, b = to >> shift & 0xFF;
+    result |= (uint32_t)(a + (b - a) * percent / 100) << shift;
+  }
+  return result;
+}
+
+// Fills a square with slightly rounded corners, directly in "pixels"
+void fillTile(int left, int top, int size, uint32_t rgb) {
+  static const int CORNER[] = {3, 1, 1};  // pixels removed from the first and last rows
+  uint16_t color = toScreenColor(rgb);
+  for (int y = 0; y < size; y++) {
+    int edge = min(y, size - 1 - y);
+    int cut = edge < 3 ? CORNER[edge] : 0;
+    uint16_t *row = pixels + (top + y) * WIDTH + left;
+    std::fill(row + cut, row + size - cut, color);
+  }
+}
+
+// The board is on the right, the score on the left
+void draw2048(const Game2048 &game, uint32_t best, bool over) {
+  static const uint8_t *const FONTS[] = {u8g2_font_helvB18_tf, u8g2_font_helvB14_tf, u8g2_font_helvB10_tf, u8g2_font_helvB08_tf};
+  const int TILE = 36, GAP = 4;
+  const int BOARD = Game2048::SIZE * (TILE + GAP) - GAP;
+  const int LEFT = WIDTH - ITEM_MARGIN - BOARD, TOP = (HEIGHT - BOARD) / 2;
+  const int DARK_TILES = 3;  // 2, 4 and 8 are close to the background, the others to the color of the text
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+
+  // The numbers have two colors, so they are drawn in two layers
+  for (bool dark : {false, true}) {
+    for (int row = 0; row < Game2048::SIZE; row++) {
+      for (int column = 0; column < Game2048::SIZE; column++) {
+        const int tile = game.cells[row][column];
+        const int left = LEFT + column * (TILE + GAP), top = TOP + row * (TILE + GAP);
+        if (tile == 0) {
+          if (dark) fillTile(left, top, TILE, mixColors(colors.base, colors.surface, 40));
+          continue;
+        }
+        if ((tile <= DARK_TILES) != dark) continue;
+        int percent = dark ? (tile - 1) * 14 : min(100, 60 + (tile - DARK_TILES - 1) * 40 / 7);
+        fillTile(left, top, TILE, mixColors(colors.surface, colors.accent, percent));
+
+        String number((uint32_t)1 << tile);
+        int width = 0;
+        for (const uint8_t *font : FONTS) {
+          u8g2_SetFont(&canvas, font);
+          width = u8g2_GetUTF8Width(&canvas, number.c_str());
+          if (width <= TILE - 4) break;
+        }
+        u8g2_DrawUTF8(&canvas, left + (TILE - width) / 2, top + (TILE + u8g2_GetAscent(&canvas)) / 2, number.c_str());
+      }
+    }
+    if (!dark) paintLayer(colors.base);
+  }
+
+  // Same color as the numbers of the dark tiles
+  auto drawSide = [&](int y, const uint8_t *font, const String &text) {
+    const int width = LEFT - 2 * ITEM_MARGIN;
+    u8g2_SetFont(&canvas, font);
+    String shown = fitText(text, width);
+    u8g2_DrawUTF8(&canvas, ITEM_MARGIN + (width - u8g2_GetUTF8Width(&canvas, shown.c_str())) / 2, y, shown.c_str());
+  };
+  drawSide(28, u8g2_font_helvB18_tf, GAMES[GAME_2048]);
+  drawSide(47, u8g2_font_helvR12_tf, lang.score);
+  drawSide(64, u8g2_font_helvB14_tf, String(game.score));
+  drawSide(83, u8g2_font_helvR12_tf, lang.bestScore);
+  drawSide(100, u8g2_font_helvB14_tf, String(best));
+  if (over) drawSide(124, u8g2_font_helvB14_tf, lang.gameOver);
+  else if (game.hasWon()) drawSide(124, u8g2_font_helvB14_tf, lang.gameWon);
+  if (over) drawSide(142, u8g2_font_helvR10_tf, lang.playAgain);
+  drawSide(158, u8g2_font_helvR10_tf, lang.exitGame);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Adds a "2", or sometimes a "4", in a random empty cell
+void addRandomTile(Game2048 &game) {
+  game.addTile(random(game.emptyCount()), random(10) == 0 ? 2 : 1);
+}
+
+void start2048(Game2048 &game) {
+  game = Game2048();
+  addRandomTile(game);
+  addRandomTile(game);
+}
+
+// The best score is kept with the settings
+uint32_t loadBest2048() {
+  if (!preferences.begin(SETTINGS_NAME, false)) return 0;
+  uint32_t best = preferences.getUInt("best2048", 0);
+  preferences.end();
+  return best;
+}
+
+void saveBest2048(uint32_t best) {
+  bool saved = preferences.begin(SETTINGS_NAME, false);
+  if (saved) {
+    saved = preferences.putUInt("best2048", best) > 0;
+    preferences.end();
+  }
+  if (!saved) Serial.println("Cannot save the best score");
+}
+
+// Plays until the BOOT button is pressed. The game goes on after 2048.
+void play2048() {
+  const uint32_t RESTART_DELAY_MS = 1000;  // so that a swipe too many doesn't hide the final board
+  Game2048 game;
+  uint32_t best = loadBest2048(), savedBest = best;
+  bool over = false;
+  uint32_t overTime = 0;
+
+  start2048(game);
+  draw2048(game, best, over);
+  while (!isBootPressed()) {
+    Swipe swipe = nextSwipe(20);  // short, to notice the button
+    if (swipe == SWIPE_NONE) continue;
+    if (over) {
+      if (millis() - overTime < RESTART_DELAY_MS) continue;
+      start2048(game);
+      over = false;
+    } else {
+      int dx = swipe == SWIPE_RIGHT ? 1 : swipe == SWIPE_LEFT ? -1 : 0;
+      int dy = swipe == SWIPE_DOWN ? 1 : swipe == SWIPE_UP ? -1 : 0;
+      if (!game.move(dx, dy)) continue;
+      addRandomTile(game);
+      best = max(best, game.score);
+      over = !game.canMove();
+      overTime = millis();
+    }
+    draw2048(game, best, over);
+    if (over && best != savedBest) {
+      saveBest2048(best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest2048(best);
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -956,6 +1115,9 @@ void onSwipeRight() {
     gamesMenu.selected = 0;
     menu = &gamesMenu;
     drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_2048) {
+    play2048();
+    drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
     menu = &optionsMenu;
@@ -979,7 +1141,7 @@ void onSwipeRight() {
     drawMenu();
     saveSettings();
   }
-  // TODO: Shutdown and the games do nothing for now
+  // TODO: Shutdown and the other games do nothing for now
 }
 
 // Swipe left: back to the parent folder, or to the main menu
@@ -998,6 +1160,7 @@ void onSwipeLeft() {
 void setup() {
   Serial.begin(115200);
   prepareCard();
+  pinMode(BOOT_BUTTON, INPUT_PULLUP);
   loadSettings();
   initScreen();
   drawMenu();

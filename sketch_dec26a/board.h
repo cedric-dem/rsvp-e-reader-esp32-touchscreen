@@ -27,6 +27,7 @@ const int SD_CS = 4;
 const int TOUCH_SDA = 18, TOUCH_SCL = 19, TOUCH_RES = 20, TOUCH_INT = 21;
 const uint8_t TOUCH_ADDRESS = 0x63;
 const int BATTERY_PIN = 0;
+const int BOOT_BUTTON = 9;  // LOW when pressed; a normal button once the program runs
 
 inline VFSImpl *const cardFiles = new VFSImpl();
 inline fs::FS card{fs::FSImplPtr(cardFiles)};
