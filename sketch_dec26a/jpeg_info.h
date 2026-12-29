@@ -5,7 +5,7 @@
 
 // What the header of a JPEG says
 struct JpegInfo {
-  size_t position = 0;  // 0 if there is no image header, otherwise where it is (or 1 if it is not in memory)
+  bool found = false;
   int type = 0;         // 0xC0 or 0xC1: baseline, 0xC2: progressive
   int bits = 0, width = 0, height = 0, channels = 0;
   int samplingX[4] = {}, samplingY[4] = {};
@@ -32,7 +32,7 @@ inline String layoutName(const JpegInfo &info) {
 // Describes the content of a file, such as "4000x3000, baseline, 4:2:0, 8 bits"
 // "data" is the start of the file.
 inline String describeFile(const JpegInfo &info, const uint8_t *data, size_t size) {
-  if (info.position) {
+  if (info.found) {
     String type = info.type == 0xC2 ? String("progressive") : info.type <= 0xC1 ? String("baseline") : "type " + String(info.type, HEX);
     return String(info.width) + "x" + info.height + ", " + type + ", " + layoutName(info) + ", " + info.bits + " bits";
   }

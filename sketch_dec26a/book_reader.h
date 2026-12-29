@@ -2,7 +2,7 @@
 //
 // An EPUB is a ZIP file that contains one web page per chapter.
 // The chapters of a text file are separated by the word "<New_Page>".
-// The text is read little by little, so that books of any size work without PSRAM.
+// The text is read little by little, as a whole book can be larger than the memory.
 // Everything is converted to UTF-8.
 //
 // Not supported: EPUBs protected by DRM, ZIP64 (files over 4 GB).
@@ -13,7 +13,7 @@
 #include <map>
 #include <string>
 #include <vector>
-#include "board.h"
+#include "esp_heap_caps.h"
 #include "miniz.h"  // decompression, included in the ROM of the ESP32
 #include "reason.h"
 
@@ -37,7 +37,7 @@ struct Buffer {
 
   bool allocate(size_t newSize) {
     clear();
-    data = (uint8_t *)heap_caps_malloc(newSize + 1, BIG_MEMORY);
+    data = (uint8_t *)heap_caps_malloc(newSize + 1, MALLOC_CAP_8BIT);
     if (!data) return false;
     size = newSize;
     data[size] = 0;
@@ -325,7 +325,7 @@ inline Reason fail(Reason reason, const std::string &details) {
 }
 
 inline Reason memoryFailure(size_t size) {
-  return fail(REASON_MEMORY, "Needs " + std::to_string(size / 1024) + " KB" + MEMORY_HINT);
+  return fail(REASON_MEMORY, "Needs " + std::to_string(size / 1024) + " KB");
 }
 
 // Reads a part of a file from its start to its end, and decompresses it if needed

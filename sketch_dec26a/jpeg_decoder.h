@@ -1,4 +1,4 @@
-// Small decoder of baseline JPEG files, for the chips without PSRAM that Espressif's decoder doesn't support.
+// Small decoder of baseline JPEG files, as Espressif's one doesn't support the ESP32-C6.
 // It keeps only one row of blocks in memory, so the size of the file doesn't matter.
 // Supports gray images and all the usual color layouts (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1).
 #pragma once
@@ -220,7 +220,7 @@ private:
 
   Reason readFrame(int type, int &left) {
     if (left < 6) return REASON_DAMAGED;
-    info.position = 1;
+    info.found = true;
     info.type = type;
     info.bits = nextByte();
     info.height = next16();
@@ -308,7 +308,7 @@ private:
   }
 
   Reason readScan(int left) {
-    if (!info.position) return REASON_DAMAGED;
+    if (!info.found) return REASON_DAMAGED;
     int count = nextByte();
     if (left != 4 + 2 * count) return REASON_DAMAGED;
     if (count != info.channels) return REASON_OTHER;  // one scan per color: very rare

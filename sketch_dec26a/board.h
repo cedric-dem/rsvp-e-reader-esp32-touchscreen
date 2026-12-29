@@ -1,60 +1,23 @@
-// What differs between the supported boards: pins, screen controller, SD card and memory.
-// The board is recognized from the one selected in the Arduino IDE.
+// Waveshare ESP32-C6-Touch-LCD-1.47: pins, screen controller and SD card.
+// The version without "Touch" has other pins and another screen controller.
 #pragma once
 
 #include <Arduino.h>
 #include <FS.h>
+#include <vfs_api.h>
+#include "driver/sdspi_host.h"
 #include "driver/spi_master.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
-
-const spi_host_device_t LCD_HOST = SPI2_HOST;
-
-#if CONFIG_IDF_TARGET_ESP32S3
-// ---------- Waveshare ESP32-S3-LCD-1.47B ----------
-
-#include <SD_MMC.h>
-
-#define USE_ESP_JPEG 1  // Espressif's fast decoder
-
-const int LCD_MOSI = 45, LCD_SCLK = 40, LCD_MISO = -1, LCD_CS = 42, LCD_DC = 41, LCD_RES = 39;
-const int LCD_BL = 46;  // 46 on the 1.47B, but 48 on the 1.47 without "B"
-const int SD_CLK = 14, SD_CMD = 15, SD_D0 = 16, SD_D1 = 18, SD_D2 = 17, SD_D3 = 21;
-const int BUTTON = 0;       // BOOT
-const int BATTERY_PIN = 1;
-
-const uint32_t BIG_MEMORY = MALLOC_CAP_SPIRAM;  // where the large buffers are
-const char *const MEMORY_HINT = " (is PSRAM enabled?)";
-const size_t VIDEO_BUFFER_SIZE = 512 * 1024;  // largest frame accepted
-
-inline fs::FS &card = SD_MMC;
-
-// Before the screen is initialized
-inline void prepareCard() {
-  if (!SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0, SD_D1, SD_D2, SD_D3)) Serial.println("Wrong SD card pins");
-}
-
-// Mounts the card again each time, so that it can be changed while the reader is on
-inline void mountCard() {
-  SD_MMC.end();
-  if (!SD_MMC.begin("/sdcard")) Serial.println("Cannot read the SD card");
-}
-
-inline void initController(esp_lcd_panel_io_handle_t, esp_lcd_panel_handle_t panel) {
-  ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-}
-
-#elif CONFIG_IDF_TARGET_ESP32C6
-// ---------- Waveshare ESP32-C6-Touch-LCD-1.47 ----------
-// The version without "Touch" has other pins and another screen controller.
-
-#include <vfs_api.h>
-#include "driver/sdspi_host.h"
 #include "esp_vfs_fat.h"
 
-#define USE_ESP_JPEG 0  // doesn't exist for this chip: see jpeg_decoder.h
+#if !CONFIG_IDF_TARGET_ESP32C6
+#error "Select the board ESP32C6 Dev Module"
+#endif
+
+const spi_host_device_t LCD_HOST = SPI2_HOST;
 
 // The screen and the SD card share the same SPI bus
 const int LCD_MOSI = 2, LCD_SCLK = 1, LCD_MISO = 3, LCD_CS = 14, LCD_DC = 15, LCD_RES = 22;
@@ -62,10 +25,6 @@ const int LCD_BL = 23;
 const int SD_CS = 4;
 const int BUTTON = 9;       // BOOT
 const int BATTERY_PIN = 0;
-
-const uint32_t BIG_MEMORY = MALLOC_CAP_8BIT;  // no PSRAM
-const char *const MEMORY_HINT = "";
-const size_t VIDEO_BUFFER_SIZE = 96 * 1024;  // largest frame accepted, about
 
 inline VFSImpl *const cardFiles = new VFSImpl();
 inline fs::FS card{fs::FSImplPtr(cardFiles)};
@@ -144,7 +103,3 @@ inline void initController(esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t)
     ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(io, command.code, command.data, command.size));
   }
 }
-
-#else
-#error "Select an ESP32-S3 or ESP32-C6 board"
-#endif

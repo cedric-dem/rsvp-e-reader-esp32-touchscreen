@@ -1,10 +1,8 @@
-// RSVP e-reader for two Waveshare boards with a 172x320 screen, used in landscape (see board.h):
+// RSVP e-reader for the Waveshare ESP32-C6-Touch-LCD-1.47 (172x320 screen, used in landscape)
 //
-// - ESP32-C6-Touch-LCD-1.47. Arduino IDE board: "ESP32C6 Dev Module", with these settings in the Tools menu:
-//   USB CDC On Boot "Enabled", Flash Size "8MB", Partition Scheme "8M with spiffs (3MB APP/1.5MB SPIFFS)"
-// - ESP32-S3-LCD-1.47B. Arduino IDE board: "Waveshare ESP32-S3-LCD-1.47"
-//
-// Library: U8g2 (only used for its fonts and drawing functions)
+// Arduino IDE board: "ESP32C6 Dev Module", with these settings in the Tools menu:
+//                    USB CDC On Boot "Enabled", Flash Size "8MB", Partition Scheme "8M with spiffs (3MB APP/1.5MB SPIFFS)"
+// Library          : U8g2 (only used for its fonts and drawing functions)
 //
 // BOOT button: 1 click = selection down, 2 clicks = open or apply the selected item, 3 clicks = back
 // While a video plays: 1 click = pause / resume, 3 clicks = back to the folder
@@ -35,6 +33,7 @@ const int MAX_CLICKS = 3;
 
 // Videos
 const int VIDEO_FPS = 20;  // must match the fps= value given to ffmpeg, as .mjpeg files don't contain it
+const size_t VIDEO_BUFFER_SIZE = 96 * 1024;  // limits the size of a frame
 const size_t VIDEO_CHUNK_SIZE = 16 * 1024;    // read from the SD card at once
 struct FrameReader;  // defined below; the Arduino IDE needs its name before the first function
 
@@ -294,8 +293,7 @@ void initScreen() {
   if (!ledcAttach(LCD_BL, BACKLIGHT_FREQUENCY, BACKLIGHT_BITS)) Serial.println("Cannot control the backlight");
   ledcWrite(LCD_BL, 0);
 
-  // The JPEG decoder needs an aligned buffer, with some more lines than the screen
-  pixels = (uint16_t *)heap_caps_aligned_calloc(16, 1, SCREEN_SIZE + 16 * WIDTH * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+  pixels = (uint16_t *)heap_caps_calloc(1, SCREEN_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
   if (!pixels) {
     Serial.println("Not enough memory for the screen");
     abort();
@@ -508,34 +506,6 @@ void showError(const String &path, Reason reason) {
 
 // Decodes one image of a video into "pixels". Returns REASON_NONE if it worked.
 Reason decodeFrame(uint8_t *data, size_t size, int *w, int *h) {
-#if USE_ESP_JPEG
-  jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
-  config.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;  // byte order expected by the screen
-  jpeg_dec_handle_t decoder = nullptr;
-  jpeg_error_t error = jpeg_dec_open(&config, &decoder);
-  if (error != JPEG_ERR_OK) return jpegFailure(data, size, "open", error);
-
-  jpeg_dec_io_t io = {};
-  io.inbuf = data;
-  io.inbuf_len = size;
-  io.outbuf = (uint8_t *)pixels;
-  jpeg_dec_header_info_t info = {};
-  Reason reason = REASON_NONE;
-  error = jpeg_dec_parse_header(decoder, &io, &info);
-  if (error != JPEG_ERR_OK) {
-    reason = jpegFailure(data, size, "header", error);
-  } else if (info.width > WIDTH || info.height > HEIGHT) {
-    jpegFailure(data, size, "size", 0);
-    reason = REASON_VIDEO_SIZE;
-  } else {
-    error = jpeg_dec_process(decoder, &io);
-    if (error != JPEG_ERR_OK) reason = jpegFailure(data, size, "decode", error);
-  }
-  jpeg_dec_close(decoder);
-  *w = info.width;
-  *h = info.height;
-  return reason;
-#else
   static JpegDecoder decoder;
   decoder.begin(data, size);
   Reason reason = decoder.readHeader();
@@ -551,7 +521,6 @@ Reason decodeFrame(uint8_t *data, size_t size, int *w, int *h) {
   *w = decoder.info.width;
   *h = decoder.info.height;
   return reason;
-#endif
 }
 
 // An MJPEG file is a series of JPEGs, each one starting with FF D8 and ending with FF D9
@@ -636,7 +605,7 @@ Reason playFrames(FrameReader &reader) {
 void playVideo(const String &path) {
   FrameReader reader;
   reader.file = card.open(path);
-  reader.buffer = (uint8_t *)heap_caps_malloc(VIDEO_BUFFER_SIZE, BIG_MEMORY);
+  reader.buffer = (uint8_t *)heap_caps_malloc(VIDEO_BUFFER_SIZE, MALLOC_CAP_8BIT);
   reader.chunk = (uint8_t *)heap_caps_malloc(VIDEO_CHUNK_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
 
   Reason reason;
@@ -644,7 +613,7 @@ void playVideo(const String &path) {
     errorDetails = "Cannot open the file";
     reason = REASON_READ;
   } else if (!reader.buffer || !reader.chunk) {
-    errorDetails = String("Free memory: ") + heap_caps_get_free_size(BIG_MEMORY) / 1024 + " KB" + MEMORY_HINT;
+    errorDetails = String("Free memory: ") + ESP.getFreeHeap() / 1024 + " KB";
     reason = REASON_MEMORY;
   } else {
     reason = playFrames(reader);
