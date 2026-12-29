@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048 and Snake exist for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048, Connect 4 and Snake exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -21,6 +21,7 @@
 #include "board.h"
 #include "book_reader.h"
 #include "game_2048.h"
+#include "game_connect4.h"
 #include "game_snake.h"
 #include "image_decoder.h"
 
@@ -88,7 +89,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_SNAKE = 8;  // positions in GAMES
+const int GAME_2048 = 0, GAME_CONNECT4 = 2, GAME_SNAKE = 8;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -103,6 +104,7 @@ struct Language {
   const char *noCard, *emptyFolder;
   const char *loading;
   const char *score, *bestScore, *gameOver, *gameWon, *playAgain, *exitGame;
+  const char *you, *computer, *gameDraw;
   const char *reasons[REASON_COUNT];
 };
 
@@ -114,6 +116,7 @@ const Language LANGUAGES[] = {
    "No readable SD card. Insert a card formatted as FAT32 (not exFAT), then open this menu again.", "Empty folder",
    "Loading...",
    "Score", "Best", "Game over", "You win!", "Swipe: new game", "BOOT: exit",
+   "You", "Computer", "Draw",
    {"The file cannot be read from the SD card. Is the card still in place?",
     "This is not a JPEG file, despite its name. Convert it to JPEG.",
     "Progressive JPEG: not supported. Save it again as a baseline JPEG.",
@@ -134,6 +137,7 @@ const Language LANGUAGES[] = {
    "Carte SD illisible ou absente. Insérez une carte formatée en FAT32 (pas exFAT), puis rouvrez ce menu.", "Dossier vide",
    "Chargement...",
    "Score", "Record", "Perdu !", "Gagné !", "Glisser : rejouer", "BOOT : quitter",
+   "Vous", "Ordinateur", "Égalité",
    {"Lecture du fichier impossible. La carte SD est-elle toujours en place ?",
     "Ce n'est pas un fichier JPEG, malgré son nom. Convertissez-le en JPEG.",
     "JPEG progressif : non géré. Réenregistrez-le en JPEG standard (baseline).",
@@ -154,6 +158,7 @@ const Language LANGUAGES[] = {
    "Tarjeta SD ausente o ilegible. Inserte una tarjeta en formato FAT32 (no exFAT) y vuelva a abrir este menú.", "Carpeta vacía",
    "Cargando...",
    "Puntos", "Récord", "Fin del juego", "¡Has ganado!", "Deslizar: otra vez", "BOOT: salir",
+   "Tú", "Ordenador", "Empate",
    {"No se puede leer el archivo. ¿Sigue la tarjeta SD en su sitio?",
     "No es un archivo JPEG, a pesar de su nombre. Conviértalo a JPEG.",
     "JPEG progresivo: no compatible. Guárdelo de nuevo como JPEG estándar (baseline).",
@@ -869,8 +874,10 @@ const int GAME_BOARD = 156;
 const int GAME_LEFT = WIDTH - ITEM_MARGIN - GAME_BOARD, GAME_TOP = (HEIGHT - GAME_BOARD) / 2;
 const uint32_t RESTART_DELAY_MS = 1000;  // so that a swipe too many doesn't hide the end of a game
 
-// Draws the texts on the left of the board. "over" shows how to play again.
-void drawGameSide(const char *title, uint32_t score, uint32_t best, const char *status, bool over) {
+// Draws the texts on the left of the board: two numbers with their labels, then the status.
+// "over" shows how to play again.
+void drawGameSide(const char *title, const char *label1, uint32_t number1, const char *label2, uint32_t number2,
+                  const char *status, bool over) {
   const Language &lang = LANGUAGES[language];
   auto drawSide = [&](int y, const uint8_t *font, const String &text) {
     const int width = GAME_LEFT - 2 * ITEM_MARGIN;
@@ -879,10 +886,10 @@ void drawGameSide(const char *title, uint32_t score, uint32_t best, const char *
     u8g2_DrawUTF8(&canvas, ITEM_MARGIN + (width - u8g2_GetUTF8Width(&canvas, shown.c_str())) / 2, y, shown.c_str());
   };
   drawSide(28, u8g2_font_helvB18_tf, title);
-  drawSide(47, u8g2_font_helvR12_tf, lang.score);
-  drawSide(64, u8g2_font_helvB14_tf, String(score));
-  drawSide(83, u8g2_font_helvR12_tf, lang.bestScore);
-  drawSide(100, u8g2_font_helvB14_tf, String(best));
+  drawSide(47, u8g2_font_helvR12_tf, label1);
+  drawSide(64, u8g2_font_helvB14_tf, String(number1));
+  drawSide(83, u8g2_font_helvR12_tf, label2);
+  drawSide(100, u8g2_font_helvB14_tf, String(number2));
   drawSide(124, u8g2_font_helvB14_tf, status);
   if (over) drawSide(142, u8g2_font_helvR10_tf, lang.playAgain);
   drawSide(158, u8g2_font_helvR10_tf, lang.exitGame);
@@ -953,7 +960,7 @@ void draw2048(const Game2048 &game, uint32_t best, bool over) {
   }
 
   // Same color as the numbers of the dark tiles
-  drawGameSide(GAMES[GAME_2048], game.score, best, over ? lang.gameOver : game.hasWon() ? lang.gameWon : "", over);
+  drawGameSide(GAMES[GAME_2048], lang.score, game.score, lang.bestScore, best, over ? lang.gameOver : game.hasWon() ? lang.gameWon : "", over);
   paintLayer(colors.accent);
   sendPixels();
 }
@@ -1026,7 +1033,8 @@ void drawSnake(const SnakeGame &game, uint32_t best, bool over) {
 
   u8g2_ClearBuffer(&canvas);
   u8g2_SetDrawColor(&canvas, 1);
-  drawGameSide(GAMES[GAME_SNAKE], game.score(), best, game.hasWon() ? lang.gameWon : over ? lang.gameOver : "", over);
+  drawGameSide(GAMES[GAME_SNAKE], lang.score, game.score(), lang.bestScore, best,
+               game.hasWon() ? lang.gameWon : over ? lang.gameOver : "", over);
   paintLayer(colors.accent);
   sendPixels();
 }
@@ -1088,6 +1096,124 @@ void playSnake() {
     }
   }
   if (best != savedBest) saveBest(BEST, best);
+}
+
+// ---------- Connect 4 ----------
+
+void fillDisc(int left, int top, int size, uint32_t rgb) {
+  uint16_t color = toScreenColor(rgb);
+  for (int y = 0; y < size; y++) {
+    for (int x = 0; x < size; x++) {
+      int dx = 2 * x - size + 1, dy = 2 * y - size + 1;  // twice the distance to the center
+      if (dx * dx + dy * dy <= size * size) pixels[(top + y) * WIDTH + left + x] = color;
+    }
+  }
+}
+
+// "looseRow" is the position of a disc of the next player that is not placed yet:
+// Connect4::ROWS = above the board, -1 = no such disc
+void drawConnect4(const Connect4 &game, int looseColumn, int looseRow, const int *wins, bool over) {
+  const int CELL = 22, DISC = 18, HOLE = 8;  // the discs of the computer have a hole
+  const int left = GAME_LEFT + (GAME_BOARD - Connect4::COLUMNS * CELL) / 2;
+  const int top = GAME_TOP + (GAME_BOARD - (Connect4::ROWS + 1) * CELL) / 2;
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  for (int y = top + CELL; y < top + (Connect4::ROWS + 1) * CELL; y++) {
+    uint16_t *row = pixels + y * WIDTH + left;
+    std::fill(row, row + Connect4::COLUMNS * CELL, toScreenColor(colors.surface));
+  }
+
+  // At the end, the discs that are not in the winning line are darker
+  const uint64_t line = game.winningCells(Connect4::HUMAN) | game.winningCells(Connect4::COMPUTER);
+  for (int column = 0; column < Connect4::COLUMNS; column++) {
+    for (int row = 0; row <= Connect4::ROWS; row++) {
+      const int x = left + column * CELL + (CELL - DISC) / 2;
+      const int y = top + (Connect4::ROWS - row) * CELL + (CELL - DISC) / 2;
+      const uint64_t cell = Connect4::cellBit(column, row);
+      int owner = -1;
+      if (column == looseColumn && row == looseRow) owner = game.player;
+      else if (game.discs[Connect4::HUMAN] & cell) owner = Connect4::HUMAN;
+      else if (game.discs[Connect4::COMPUTER] & cell) owner = Connect4::COMPUTER;
+
+      const bool dark = line && !(line & cell);
+      if (owner < 0) fillDisc(x, y, DISC, colors.base);
+      else fillDisc(x, y, DISC, dark ? mixColors(colors.surface, colors.accent, 45) : colors.accent);
+      if (owner == Connect4::COMPUTER) fillDisc(x + (DISC - HOLE) / 2, y + (DISC - HOLE) / 2, HOLE, colors.surface);
+    }
+  }
+
+  const char *status = "";
+  if (over) status = game.hasWon(Connect4::HUMAN) ? lang.gameWon : line ? lang.gameOver : lang.gameDraw;
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_CONNECT4], lang.you, wins[Connect4::HUMAN], lang.computer, wins[Connect4::COMPUTER], status, over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Shows the disc of the next player falling, then places it. Returns false if the BOOT button was pressed.
+bool dropDisc(Connect4 &game, int column, const int *wins) {
+  const uint32_t STEP_MS = 50;
+  const int landingRow = game.landingRow(column);
+  for (int row = Connect4::ROWS; row > landingRow; row--) {
+    uint32_t start = millis();
+    drawConnect4(game, column, row, wins, false);
+    do {
+      if (isBootPressed()) return false;
+      delay(5);
+    } while (millis() - start < STEP_MS);
+  }
+  game.play(column);
+  return true;
+}
+
+// Plays against the computer until the BOOT button is pressed. Each player starts in turn.
+void playConnect4() {
+  const int MIDDLE = Connect4::COLUMNS / 2;
+  int wins[2] = {0, 0};
+  int firstPlayer = Connect4::HUMAN;
+  int selected = MIDDLE;
+  bool over = false;
+  uint32_t overTime = 0;
+  Connect4 game(firstPlayer);
+
+  drawConnect4(game, selected, Connect4::ROWS, wins, over);
+  while (!isBootPressed()) {
+    if (!over && game.player == Connect4::COMPUTER) {
+      if (!dropDisc(game, game.chooseColumn(random(1000000)), wins)) return;
+      xQueueReset(swipeQueue);  // forgets the swipes made before seeing this move
+    } else {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (swipe == SWIPE_NONE) continue;
+      if (over) {
+        if (millis() - overTime < RESTART_DELAY_MS) continue;
+        firstPlayer = 1 - firstPlayer;
+        game = Connect4(firstPlayer);
+        selected = MIDDLE;
+        over = false;
+      } else if (swipe == SWIPE_LEFT) {
+        selected = (selected + Connect4::COLUMNS - 1) % Connect4::COLUMNS;
+      } else if (swipe == SWIPE_RIGHT) {
+        selected = (selected + 1) % Connect4::COLUMNS;
+      } else if (swipe == SWIPE_DOWN && game.canPlay(selected)) {
+        if (!dropDisc(game, selected, wins)) return;
+      } else {
+        continue;
+      }
+    }
+
+    const int lastPlayer = 1 - game.player;
+    const bool won = game.hasWon(lastPlayer);
+    if (won || game.isFull()) {
+      over = true;
+      overTime = millis();
+      if (won) wins[lastPlayer]++;
+    }
+    const bool humanPlays = !over && game.player == Connect4::HUMAN;
+    drawConnect4(game, selected, humanPlays ? Connect4::ROWS : -1, wins, over);
+  }
 }
 
 // ---------- SD card ----------
@@ -1223,6 +1349,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_SNAKE) {
     playSnake();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_CONNECT4) {
+    playConnect4();
     drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
