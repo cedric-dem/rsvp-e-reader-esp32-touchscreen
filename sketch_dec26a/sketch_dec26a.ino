@@ -4,7 +4,7 @@
 //                    USB CDC On Boot "Enabled", Flash Size "8MB", Partition Scheme "8M with spiffs (3MB APP/1.5MB SPIFFS)"
 // Library          : U8g2 (only used for its fonts and drawing functions)
 //
-// Touch screen: swipe down = next item, swipe right = open or apply the selected item, swipe left = back
+// Touch screen: swipe down = next item, swipe up = previous item, swipe right = open or apply the selected item, swipe left = back
 // While a video plays: swipe down = pause / resume, swipe left = back to the folder
 //
 // Videos: .mjpeg or .mjpg files, 320x172 at most, no sound
@@ -26,7 +26,7 @@ const int HEIGHT = 172;
 const size_t SCREEN_SIZE = WIDTH * HEIGHT * sizeof(uint16_t);
 
 // Swipes
-enum Swipe { SWIPE_NONE, SWIPE_DOWN, SWIPE_RIGHT, SWIPE_LEFT };
+enum Swipe { SWIPE_NONE, SWIPE_DOWN, SWIPE_UP, SWIPE_RIGHT, SWIPE_LEFT };
 const int SWIPE_DISTANCE = 40;          // pixels the finger must move, about 4 mm
 const uint32_t TOUCH_RELEASE_MS = 150;  // without news from the touch screen, the finger is considered lifted
 
@@ -907,7 +907,7 @@ Swipe readSwipe(bool touched, int x, int y) {
 
   finished = true;
   if (abs(dx) > abs(dy)) return dx > 0 ? SWIPE_RIGHT : SWIPE_LEFT;
-  return dy > 0 ? SWIPE_DOWN : SWIPE_NONE;  // up does nothing
+  return dy > 0 ? SWIPE_DOWN : SWIPE_UP;
 }
 
 // Watches the touch screen all the time, so that no swipe is missed while a video plays
@@ -935,6 +935,13 @@ Swipe nextSwipe(uint32_t waitMs) {
 void onSwipeDown() {
   if (menu->count == 0) return;  // empty folder
   menu->selected = (menu->selected + 1) % menu->count;
+  drawMenu();
+}
+
+// Swipe up: previous item, on to the last item after the first one
+void onSwipeUp() {
+  if (menu->count == 0) return;  // empty folder
+  menu->selected = (menu->selected + menu->count - 1) % menu->count;
   drawMenu();
 }
 
@@ -1007,6 +1014,7 @@ void setup() {
 void loop() {
   switch (nextSwipe(100)) {
     case SWIPE_DOWN: onSwipeDown(); break;
+    case SWIPE_UP: onSwipeUp(); break;
     case SWIPE_RIGHT: onSwipeRight(); break;
     case SWIPE_LEFT: onSwipeLeft(); break;
     default: break;
