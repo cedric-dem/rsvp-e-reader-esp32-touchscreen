@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush, Paint Run, Pinball and Snake exist for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush, Paint Run, Pinball, Rally and Snake exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -27,6 +27,7 @@
 #include "game_frogger.h"
 #include "game_pacman.h"
 #include "game_pinball.h"
+#include "game_pong.h"
 #include "game_snake.h"
 #include "image_decoder.h"
 
@@ -94,7 +95,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_PINBALL = 6, GAME_SNAKE = 8;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_PINBALL = 6, GAME_RALLY = 7, GAME_SNAKE = 8;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -1741,6 +1742,93 @@ void playPinball() {
   if (best != savedBest) saveBest(BEST, best);
 }
 
+// ---------- Rally ----------
+
+void drawRally(const Rally &game) {
+  static_assert(Rally::SIZE == GAME_BOARD);
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const bool over = game.isOver();
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  fillBox(GAME_LEFT, GAME_TOP, Rally::SIZE, Rally::SIZE, mixColors(colors.base, colors.surface, 60));
+  for (int player : {Rally::HUMAN, Rally::COMPUTER}) {
+    // The computer is darker
+    const uint32_t rgb = player == Rally::HUMAN ? colors.accent : mixColors(colors.surface, colors.accent, 60);
+    const int fenceTop = player == Rally::HUMAN ? Rally::SIZE - Rally::BLOCK_HEIGHT : 0;
+    for (int i = 0; i < Rally::BLOCKS; i++) {
+      if (!game.fences[player][i]) continue;
+      fillBox(GAME_LEFT + i * Rally::BLOCK_WIDTH + 1, GAME_TOP + fenceTop + 1, Rally::BLOCK_WIDTH - 2, Rally::BLOCK_HEIGHT - 2,
+              mixColors(colors.surface, colors.accent, 40));
+    }
+    fillBox(GAME_LEFT + game.paddleLeft(player), GAME_TOP + Rally::PADDLE_TOP[player], Rally::PADDLE_WIDTH, Rally::PADDLE_HEIGHT, rgb);
+  }
+  fillDisc(GAME_LEFT + game.ballLeft(), GAME_TOP + game.ballTop(), Rally::BALL, colors.accent);
+
+  const char *status = !over ? "" : game.hasWon(Rally::HUMAN) ? lang.gameWon : lang.gameOver;
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_RALLY], lang.you, game.points[Rally::HUMAN], lang.computer, game.points[Rally::COMPUTER], status, over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays against the computer until the BOOT button is pressed. Swipe left or right to move the paddle at the bottom.
+// Each round waits for a swipe, which also moves the paddle.
+void playRally() {
+  const uint32_t FRAME_MS = 25;
+  const uint32_t MAX_FRAME_MS = 100;  // a longer frame slows the game down rather than making the ball jump
+  const uint32_t STOP_DELAY_MS = 700;  // to see what happened
+  enum { WAITING, RUNNING, STOPPED, OVER } state = WAITING;
+  Rally game(esp_random());
+  uint32_t lastFrame = 0, stopTime = 0;
+  uint32_t progress = 0;  // thousandths of a step not played yet
+  auto movePaddle = [&](Swipe swipe) {
+    if (swipe == SWIPE_LEFT) game.movePaddle(-1);
+    else if (swipe == SWIPE_RIGHT) game.movePaddle(1);
+  };
+
+  drawRally(game);
+  while (!isBootPressed()) {
+    if (state != RUNNING) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (state == STOPPED) {
+        if (millis() - stopTime < STOP_DELAY_MS) continue;
+        xQueueReset(swipeQueue);
+        game.startRound();
+        state = WAITING;
+        drawRally(game);
+      } else if (swipe == SWIPE_NONE) {
+        continue;
+      } else if (state == WAITING) {
+        movePaddle(swipe);
+        progress = 0;
+        lastFrame = millis();
+        state = RUNNING;
+      } else if (millis() - stopTime >= RESTART_DELAY_MS) {
+        game = Rally(esp_random());
+        state = WAITING;
+        drawRally(game);
+      }
+      continue;
+    }
+
+    delay(1);  // lets the other tasks run, even if drawing takes the whole frame
+    const uint32_t elapsed = millis() - lastFrame;
+    if (elapsed < FRAME_MS) continue;
+    lastFrame += elapsed;
+    for (Swipe swipe = nextSwipe(0); swipe != SWIPE_NONE; swipe = nextSwipe(0)) movePaddle(swipe);
+
+    progress += min(elapsed, MAX_FRAME_MS) * game.stepsPerSecond();
+    for (; progress >= 1000 && state == RUNNING; progress -= 1000) {
+      if (game.step() == Rally::MOVED) continue;
+      state = game.isOver() ? OVER : STOPPED;
+      stopTime = millis();
+    }
+    drawRally(game);
+  }
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -1892,6 +1980,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_PINBALL) {
     playPinball();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_RALLY) {
+    playRally();
     drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
