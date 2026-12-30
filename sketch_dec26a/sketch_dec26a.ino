@@ -22,6 +22,7 @@
 #include "book_reader.h"
 #include "game_2048.h"
 #include "game_breakbrick.h"
+#include "game_chess.h"
 #include "game_connect4.h"
 #include "game_flappy.h"
 #include "game_frogger.h"
@@ -95,9 +96,9 @@ enum { MAIN_BROWSE, MAIN_GAMES, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
 enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
 
 // Games, in the order of the screen. Their names are the same in all languages.
-const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
+const char *const GAMES[] = {"2048", "Break-brick", "Chess", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_PINBALL = 6, GAME_RALLY = 7, GAME_SNAKE = 8, GAME_STARFALL = 9, GAME_STONES = 10;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CHESS = 2, GAME_CONNECT4 = 3, GAME_FLAPPY = 4, GAME_MOLE = 5, GAME_PAINT = 6, GAME_PINBALL = 7, GAME_RALLY = 8, GAME_SNAKE = 9, GAME_STARFALL = 10, GAME_STONES = 11;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -112,7 +113,7 @@ struct Language {
   const char *noCard, *emptyFolder;
   const char *loading;
   const char *score, *bestScore, *gameOver, *gameWon, *playAgain, *exitGame;
-  const char *you, *computer, *gameDraw;
+  const char *you, *computer, *gameDraw, *check;
   const char *reasons[REASON_COUNT];
 };
 
@@ -124,7 +125,7 @@ const Language LANGUAGES[] = {
    "No readable SD card. Insert a card formatted as FAT32 (not exFAT), then open this menu again.", "Empty folder",
    "Loading...",
    "Score", "Best", "Game over", "You win!", "Swipe: new game", "BOOT: exit",
-   "You", "Computer", "Draw",
+   "You", "Computer", "Draw", "Check!",
    {"The file cannot be read from the SD card. Is the card still in place?",
     "This is not a JPEG file, despite its name. Convert it to JPEG.",
     "Progressive JPEG: not supported. Save it again as a baseline JPEG.",
@@ -145,7 +146,7 @@ const Language LANGUAGES[] = {
    "Carte SD illisible ou absente. Insérez une carte formatée en FAT32 (pas exFAT), puis rouvrez ce menu.", "Dossier vide",
    "Chargement...",
    "Score", "Record", "Perdu !", "Gagné !", "Glisser : rejouer", "BOOT : quitter",
-   "Vous", "Ordinateur", "Égalité",
+   "Vous", "Ordinateur", "Égalité", "Échec !",
    {"Lecture du fichier impossible. La carte SD est-elle toujours en place ?",
     "Ce n'est pas un fichier JPEG, malgré son nom. Convertissez-le en JPEG.",
     "JPEG progressif : non géré. Réenregistrez-le en JPEG standard (baseline).",
@@ -166,7 +167,7 @@ const Language LANGUAGES[] = {
    "Tarjeta SD ausente o ilegible. Inserte una tarjeta en formato FAT32 (no exFAT) y vuelva a abrir este menú.", "Carpeta vacía",
    "Cargando...",
    "Puntos", "Récord", "Fin del juego", "¡Has ganado!", "Deslizar: otra vez", "BOOT: salir",
-   "Tú", "Ordenador", "Empate",
+   "Tú", "Ordenador", "Empate", "¡Jaque!",
    {"No se puede leer el archivo. ¿Sigue la tarjeta SD en su sitio?",
     "No es un archivo JPEG, a pesar de su nombre. Conviértalo a JPEG.",
     "JPEG progresivo: no compatible. Guárdelo de nuevo como JPEG estándar (baseline).",
@@ -1227,6 +1228,165 @@ void playConnect4() {
   }
 }
 
+// ---------- Chess ----------
+
+// Pictures of the pieces, in the order of Chess::Kind, without the empty square. One bit for each pixel.
+const int PIECE_SIZE = 13;
+const uint16_t PIECES[][PIECE_SIZE] = {
+  {0b0000000000000, 0b0000000000000, 0b0000011100000, 0b0000111110000, 0b0000111110000,
+   0b0000011100000, 0b0000111110000, 0b0000011100000, 0b0000011100000, 0b0000111110000,
+   0b0001111111000, 0b0011111111100, 0b0011111111100},  // pawn
+  {0b0000000000000, 0b0000010100000, 0b0000111110000, 0b0001111111000, 0b0011011111100,
+   0b0111111111100, 0b0111101111100, 0b0011011111100, 0b0000111111100, 0b0001111111000,
+   0b0001111111000, 0b0011111111100, 0b0011111111100},  // knight
+  {0b0000001000000, 0b0000011100000, 0b0000111010000, 0b0001110111000, 0b0001101111000,
+   0b0001111111000, 0b0000111110000, 0b0000011100000, 0b0000111110000, 0b0000011100000,
+   0b0000111110000, 0b0011111111100, 0b0011111111100},  // bishop
+  {0b0000000000000, 0b0011011101100, 0b0011011101100, 0b0011111111100, 0b0001111111000,
+   0b0000111110000, 0b0000111110000, 0b0000111110000, 0b0000111110000, 0b0000111110000,
+   0b0001111111000, 0b0011111111100, 0b0011111111100},  // rook
+  {0b0100001000010, 0b0100011100010, 0b0110011100110, 0b0110111110110, 0b0011111111100,
+   0b0011111111100, 0b0001111111000, 0b0000111110000, 0b0000111110000, 0b0000111110000,
+   0b0001111111000, 0b0011111111100, 0b0011111111100},  // queen
+  {0b0000001000000, 0b0000111110000, 0b0000001000000, 0b0011101011100, 0b0111111111110,
+   0b0111111111110, 0b0111111111110, 0b0011111111100, 0b0001111111000, 0b0000111110000,
+   0b0001111111000, 0b0011111111100, 0b0011111111100},  // king
+};
+
+// The pieces of the human are filled, those of the computer are hollow
+void drawPiece(int left, int top, int kind, bool human) {
+  const Theme &colors = THEMES[theme];
+  const uint16_t body = toScreenColor(human ? colors.accent : colors.base);
+  const uint16_t edge = toScreenColor(human ? colors.base : colors.accent);
+  auto isInside = [&](int x, int y) {
+    return x >= 0 && x < PIECE_SIZE && y >= 0 && y < PIECE_SIZE && (PIECES[kind - 1][y] >> (PIECE_SIZE - 1 - x) & 1);
+  };
+  for (int y = -1; y <= PIECE_SIZE; y++) {
+    for (int x = -1; x <= PIECE_SIZE; x++) {
+      uint16_t &pixel = pixels[(top + y) * WIDTH + left + x];
+      if (isInside(x, y)) pixel = body;
+      else if (isInside(x - 1, y) || isInside(x + 1, y) || isInside(x, y - 1) || isInside(x, y + 1)) pixel = edge;
+    }
+  }
+}
+
+// "selected" is the piece to move and "target" its destination, or -1. "choices" are the possible destinations.
+// "last" is the last move, or nullptr.
+void drawChess(const Chess &game, int selected, int target, uint64_t choices, const Chess::Move *last, const int *wins, bool over) {
+  const int CELL = GAME_BOARD / Chess::SIZE, DOT = 6;
+  const int left = GAME_LEFT + (GAME_BOARD - Chess::SIZE * CELL) / 2, top = GAME_TOP + (GAME_BOARD - Chess::SIZE * CELL) / 2;
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  for (int square = 0; square < Chess::SQUARES; square++) {
+    const int column = square % Chess::SIZE, row = square / Chess::SIZE;
+    const int x = left + column * CELL, y = top + row * CELL;
+    int percent = (column + row) % 2 == 0 ? 25 : 0;
+    if (last && (square == last->from || square == last->to)) percent = 50;
+    const uint32_t background = mixColors(colors.surface, colors.accent, percent);
+    fillBox(x, y, CELL, CELL, background);
+    if (square == selected || square == target) {
+      // A frame, thicker for the destination
+      const int frame = square == target ? 2 : 1;
+      fillBox(x, y, CELL, CELL, colors.accent);
+      fillBox(x + frame, y + frame, CELL - 2 * frame, CELL - 2 * frame, background);
+    }
+    const int kind = game.kindAt(square), margin = (CELL - PIECE_SIZE) / 2;
+    if (kind != Chess::EMPTY) drawPiece(x + margin, y + margin, kind, game.belongsTo(square, Chess::HUMAN));
+    else if (choices >> square & 1) fillDisc(x + (CELL - DOT) / 2, y + (CELL - DOT) / 2, DOT, colors.accent);
+  }
+
+  const char *status = game.isCheck() ? lang.check : "";
+  if (over) status = !game.isCheck() || game.legalMoves().count > 0 ? lang.gameDraw : game.player == Chess::COMPUTER ? lang.gameWon : lang.gameOver;
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_CHESS], lang.you, wins[Chess::HUMAN], lang.computer, wins[Chess::COMPUTER], status, over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays against the computer until the BOOT button is pressed.
+// Swipe left or right to choose a piece, up to take it, left or right to choose its destination, up to play, down to cancel.
+void playChess() {
+  const uint32_t THINKING_MS = 600;  // to see the move of the human before the answer
+  const int FIRST_SQUARE = 6 * Chess::SIZE + 4;  // the pawn of the king
+  int wins[2] = {0, 0};
+  Chess game;
+  Chess::Moves moves = game.legalMoves();
+  Chess::Move last = {};
+  bool hasLast = false, over = false;
+  int selected = FIRST_SQUARE, target = -1;
+  uint64_t choices = 0;  // destinations of the selected piece, once it is taken
+  uint32_t lastTime = 0;
+
+  auto draw = [&]() {
+    const bool humanPlays = !over && game.player == Chess::HUMAN;
+    drawChess(game, humanPlays ? selected : -1, target, choices, hasLast ? &last : nullptr, wins, over);
+  };
+  auto play = [&](Chess::Move move) {
+    game.play(move);
+    last = move;
+    hasLast = true;
+    target = -1;
+    choices = 0;
+    lastTime = millis();
+    moves = game.legalMoves();
+    over = moves.count == 0 || game.isDraw();
+    if (moves.count == 0 && game.isCheck()) wins[1 - game.player]++;
+  };
+  // Squares of the pieces that can move, or destinations of the piece on the square "from"
+  auto findSquares = [&](int from) {
+    uint64_t squares = 0;
+    for (int i = 0; i < moves.count; i++) {
+      if (from < 0) squares |= (uint64_t)1 << moves.list[i].from;
+      else if (moves.list[i].from == from) squares |= (uint64_t)1 << moves.list[i].to;
+    }
+    return squares;
+  };
+
+  draw();
+  while (!isBootPressed()) {
+    if (!over && game.player == Chess::COMPUTER) {
+      if (millis() - lastTime < THINKING_MS) {
+        delay(5);
+        continue;
+      }
+      play(game.chooseMove(esp_random()));
+      // The same piece stays selected if it can still move
+      if (!over && !(findSquares(-1) >> selected & 1)) selected = Chess::nextSquare(findSquares(-1), selected, 1);
+      xQueueReset(swipeQueue);  // forgets the swipes made before seeing this move
+      draw();
+      continue;
+    }
+
+    Swipe swipe = nextSwipe(20);  // short, to notice the button
+    if (swipe == SWIPE_NONE) continue;
+    if (over) {
+      if (millis() - lastTime < RESTART_DELAY_MS) continue;
+      game = Chess();
+      moves = game.legalMoves();
+      hasLast = over = false;
+      selected = FIRST_SQUARE;
+    } else if (swipe == SWIPE_LEFT || swipe == SWIPE_RIGHT) {
+      const int side = swipe == SWIPE_LEFT ? -1 : 1;
+      if (target < 0) selected = Chess::nextSquare(findSquares(-1), selected, side);
+      else target = Chess::nextSquare(choices, target, side);
+    } else if (swipe == SWIPE_DOWN) {
+      target = -1;
+      choices = 0;
+    } else if (target < 0) {
+      choices = findSquares(selected);
+      target = Chess::nextSquare(choices, selected, 1);
+    } else {
+      const Chess::Move move = {(uint8_t)selected, (uint8_t)target};
+      selected = target;
+      play(move);
+    }
+    draw();
+  }
+}
+
 // ---------- Break-brick ----------
 
 // Fills a rectangle, directly in "pixels"
@@ -2185,6 +2345,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_CONNECT4) {
     playConnect4();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_CHESS) {
+    playChess();
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_FLAPPY) {
     playFlappy();
