@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush, Paint Run and Snake exist for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush, Paint Run, Pinball and Snake exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -26,6 +26,7 @@
 #include "game_flappy.h"
 #include "game_frogger.h"
 #include "game_pacman.h"
+#include "game_pinball.h"
 #include "game_snake.h"
 #include "image_decoder.h"
 
@@ -93,7 +94,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_SNAKE = 8;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_PINBALL = 6, GAME_SNAKE = 8;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -1626,6 +1627,120 @@ void playPaint() {
   if (best != savedBest) saveBest(BEST, best);
 }
 
+// ---------- Pinball ----------
+
+void drawPinball(const Pinball &game, uint32_t best) {
+  static_assert(Pinball::SIZE == GAME_BOARD);
+  const int SIZE = Pinball::SIZE;
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const uint32_t wall = mixColors(colors.surface, colors.accent, 25);
+  const bool over = game.balls == 0;
+  auto drawCircle = [&](int x, int y, int radius, uint32_t rgb) {
+    fillDisc(GAME_LEFT + x - radius, GAME_TOP + y - radius, 2 * radius, rgb);
+  };
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  fillBox(GAME_LEFT, GAME_TOP, SIZE, SIZE, mixColors(colors.base, colors.surface, 60));
+  // The solid parts, column by column, on both sides
+  for (int x = 0; x < Pinball::SLOPE_WIDTH; x++) {
+    const int slope = Pinball::SLOPE_TOP + x * (Pinball::SLOPE_BOTTOM - Pinball::SLOPE_TOP) / Pinball::SLOPE_WIDTH;
+    for (int left : {GAME_LEFT + x, GAME_LEFT + SIZE - 1 - x}) {
+      if (x < Pinball::CORNER) fillBox(left, GAME_TOP, 1, Pinball::CORNER - x, wall);
+      fillBox(left, GAME_TOP + slope, 1, SIZE - slope, wall);
+    }
+  }
+
+  for (int i = 0; i < Pinball::LAMPS; i++) {
+    drawCircle(Pinball::LAMP_X[i], Pinball::LAMP_Y, Pinball::LAMP_RADIUS, game.lamps[i] ? colors.accent : wall);
+  }
+  for (const Pinball::Bumper &bumper : Pinball::BUMPER) {
+    drawCircle(bumper.x, bumper.y, bumper.radius, mixColors(colors.surface, colors.accent, 65));
+    drawCircle(bumper.x, bumper.y, bumper.radius - 3, wall);
+  }
+  // The levers, as a line of discs
+  for (Pinball::Side side : {Pinball::LEFT, Pinball::RIGHT}) {
+    const int startX = side == Pinball::LEFT ? Pinball::LEVER_X : SIZE - Pinball::LEVER_X, startY = Pinball::LEVER_Y;
+    const int endX = lroundf(game.leverEndX(side)), endY = lroundf(game.leverEndY(side));
+    const int DISCS = 12;
+    for (int i = 0; i <= DISCS; i++) {
+      drawCircle(startX + (endX - startX) * i / DISCS, startY + (endY - startY) * i / DISCS, Pinball::LEVER_RADIUS, colors.accent);
+    }
+  }
+  drawCircle(lroundf(game.x), lroundf(game.y), Pinball::BALL, colors.accent);
+  if (!over) drawLives(game.balls, Pinball::BALLS);
+
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_PINBALL], lang.score, game.score, lang.bestScore, best, over ? lang.gameOver : "", over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays until the BOOT button is pressed. Swipe left or right to raise the lever of this side.
+// Any swipe drops the ball, which waits at the top.
+void playPinball() {
+  const uint32_t FRAME_MS = 25;
+  const uint32_t MAX_FRAME_MS = 100;  // a longer frame slows the game down rather than making the ball jump
+  const uint32_t STOP_DELAY_MS = 700;  // to see what happened
+  const char *const BEST = "bestPinball";
+  enum { WAITING, RUNNING, STOPPED, OVER } state = WAITING;
+  Pinball game;
+  uint32_t best = loadBest(BEST), savedBest = best;
+  uint32_t lastFrame = 0, stopTime = 0;
+  uint32_t late = 0;  // time not played yet, in ms
+
+  drawPinball(game, best);
+  while (!isBootPressed()) {
+    if (state != RUNNING) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (state == STOPPED) {
+        if (millis() - stopTime < STOP_DELAY_MS) continue;
+        xQueueReset(swipeQueue);
+        game.resetBall();
+        state = WAITING;
+        drawPinball(game, best);
+      } else if (swipe == SWIPE_NONE) {
+        continue;
+      } else if (state == WAITING) {
+        const int sideSpeed = random(20, 60);
+        game.launch(random(2) == 0 ? sideSpeed : -sideSpeed);
+        late = 0;
+        lastFrame = millis();
+        state = RUNNING;
+      } else if (millis() - stopTime >= RESTART_DELAY_MS) {
+        game = Pinball();
+        state = WAITING;
+        drawPinball(game, best);
+      }
+      continue;
+    }
+
+    delay(1);  // lets the other tasks run, even if drawing takes the whole frame
+    const uint32_t elapsed = millis() - lastFrame;
+    if (elapsed < FRAME_MS) continue;
+    lastFrame += elapsed;
+    for (Swipe swipe = nextSwipe(0); swipe != SWIPE_NONE; swipe = nextSwipe(0)) {
+      if (swipe == SWIPE_LEFT) game.flip(Pinball::LEFT);
+      else if (swipe == SWIPE_RIGHT) game.flip(Pinball::RIGHT);
+    }
+
+    late += min(elapsed, MAX_FRAME_MS);
+    for (; late >= Pinball::STEP_MS && state == RUNNING; late -= Pinball::STEP_MS) {
+      if (game.step() != Pinball::LOST_BALL) continue;
+      state = game.balls == 0 ? OVER : STOPPED;
+      stopTime = millis();
+    }
+    best = max(best, (uint32_t)game.score);
+    drawPinball(game, best);
+    if (state == OVER && best != savedBest) {
+      saveBest(BEST, best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest(BEST, best);
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -1774,6 +1889,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_PAINT) {
     playPaint();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_PINBALL) {
+    playPinball();
     drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
