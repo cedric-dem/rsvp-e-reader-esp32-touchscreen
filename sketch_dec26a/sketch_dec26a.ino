@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048, Connect 4 and Snake exist for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4 and Snake exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -21,6 +21,7 @@
 #include "board.h"
 #include "book_reader.h"
 #include "game_2048.h"
+#include "game_breakbrick.h"
 #include "game_connect4.h"
 #include "game_snake.h"
 #include "image_decoder.h"
@@ -89,7 +90,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_CONNECT4 = 2, GAME_SNAKE = 8;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_SNAKE = 8;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -885,7 +886,10 @@ void drawGameSide(const char *title, const char *label1, uint32_t number1, const
     String shown = fitText(text, width);
     u8g2_DrawUTF8(&canvas, ITEM_MARGIN + (width - u8g2_GetUTF8Width(&canvas, shown.c_str())) / 2, y, shown.c_str());
   };
-  drawSide(28, u8g2_font_helvB18_tf, title);
+  // Smaller if the title is too long
+  u8g2_SetFont(&canvas, u8g2_font_helvB18_tf);
+  const bool titleFits = u8g2_GetUTF8Width(&canvas, title) <= GAME_LEFT - 2 * ITEM_MARGIN;
+  drawSide(28, titleFits ? u8g2_font_helvB18_tf : u8g2_font_helvB14_tf, title);
   drawSide(47, u8g2_font_helvR12_tf, label1);
   drawSide(64, u8g2_font_helvB14_tf, String(number1));
   drawSide(83, u8g2_font_helvR12_tf, label2);
@@ -1216,6 +1220,112 @@ void playConnect4() {
   }
 }
 
+// ---------- Break-brick ----------
+
+// Fills a rectangle, directly in "pixels"
+void fillBox(int left, int top, int width, int height, uint32_t rgb) {
+  uint16_t color = toScreenColor(rgb);
+  for (int y = top; y < top + height; y++) {
+    uint16_t *row = pixels + y * WIDTH + left;
+    std::fill(row, row + width, color);
+  }
+}
+
+void drawBreakBrick(const BreakBrick &game, uint32_t best) {
+  static_assert(BreakBrick::SIZE == GAME_BOARD);
+  const int LIFE = 10, LIFE_GAP = 6, LIFE_TOP = 113;
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const bool over = game.lives == 0;
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  fillBox(GAME_LEFT, GAME_TOP, GAME_BOARD, GAME_BOARD, mixColors(colors.base, colors.surface, 60));
+  // The top rows are brighter
+  for (int row = 0; row < BreakBrick::ROWS; row++) {
+    const uint32_t rgb = mixColors(colors.surface, colors.accent, 90 - row * 15);
+    for (int column = 0; column < BreakBrick::COLUMNS; column++) {
+      if (!game.bricks[row][column]) continue;
+      fillBox(GAME_LEFT + column * BreakBrick::BRICK_WIDTH + 1, GAME_TOP + BreakBrick::BRICKS_TOP + row * BreakBrick::BRICK_HEIGHT + 1,
+              BreakBrick::BRICK_WIDTH - 2, BreakBrick::BRICK_HEIGHT - 2, rgb);
+    }
+  }
+  fillBox(GAME_LEFT + game.paddle, GAME_TOP + BreakBrick::PADDLE_TOP, BreakBrick::PADDLE_WIDTH, BreakBrick::PADDLE_HEIGHT, colors.accent);
+  fillDisc(GAME_LEFT + game.ballLeft(), GAME_TOP + game.ballTop(), BreakBrick::BALL, colors.accent);
+
+  // The lives, in place of the status: one disc for each ball left
+  const int livesLeft = (GAME_LEFT - BreakBrick::LIVES * (LIFE + LIFE_GAP) + LIFE_GAP) / 2;
+  for (int i = 0; i < BreakBrick::LIVES && !over; i++) {
+    fillDisc(livesLeft + i * (LIFE + LIFE_GAP), LIFE_TOP, LIFE, i < game.lives ? colors.accent : colors.surface);
+  }
+
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_BREAKBRICK], lang.score, game.score, lang.bestScore, best, over ? lang.gameOver : "", over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays until the BOOT button is pressed. Swipe left or right to move the paddle; the first swipe also launches the ball.
+// A new wall, with a faster ball, replaces each destroyed one.
+void playBreakBrick() {
+  const uint32_t FRAME_MS = 25;
+  const uint32_t MAX_FRAME_MS = 100;  // a longer frame slows the game down rather than making the ball jump
+  const int SLOWEST = 80, FASTEST = 140, FASTER = 15;  // speed of the ball in pixels per second, FASTER is added for each wall
+  const uint32_t LAUNCH_DELAY_MS = 500;  // so that a swipe too late doesn't launch the next ball
+  const char *const BEST = "bestBrick";
+  enum { WAITING, RUNNING, OVER } state = WAITING;
+  BreakBrick game;
+  uint32_t best = loadBest(BEST), savedBest = best;
+  uint32_t lastFrame = 0;
+  uint32_t stopTime = millis() - LAUNCH_DELAY_MS;  // the first ball can be launched at once
+  uint32_t progress = 0;                           // thousandths of a step not played yet
+
+  drawBreakBrick(game, best);
+  while (!isBootPressed()) {
+    if (state != RUNNING) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (swipe == SWIPE_NONE) continue;
+      if (state == OVER) {
+        if (millis() - stopTime < RESTART_DELAY_MS) continue;
+        game = BreakBrick();
+        state = WAITING;
+        drawBreakBrick(game, best);
+      } else if ((swipe == SWIPE_LEFT || swipe == SWIPE_RIGHT) && millis() - stopTime >= LAUNCH_DELAY_MS) {
+        const int side = swipe == SWIPE_LEFT ? -1 : 1;
+        game.launch(side);
+        game.movePaddle(side);
+        progress = 0;
+        lastFrame = millis();
+        state = RUNNING;
+      }
+      continue;
+    }
+
+    delay(1);  // lets the other tasks run, even if drawing takes the whole frame
+    const uint32_t elapsed = millis() - lastFrame;
+    if (elapsed < FRAME_MS) continue;
+    lastFrame += elapsed;
+    for (Swipe swipe = nextSwipe(0); swipe != SWIPE_NONE; swipe = nextSwipe(0)) {
+      if (swipe == SWIPE_LEFT) game.movePaddle(-1);
+      else if (swipe == SWIPE_RIGHT) game.movePaddle(1);
+    }
+
+    progress += min(elapsed, MAX_FRAME_MS) * min(FASTEST, SLOWEST + FASTER * game.wall);
+    for (; progress >= 1000 && state == RUNNING; progress -= 1000) {
+      if (game.step() == BreakBrick::MOVED) continue;
+      state = game.lives == 0 ? OVER : WAITING;
+      stopTime = millis();
+    }
+    best = max(best, (uint32_t)game.score);
+    drawBreakBrick(game, best);
+    if (state == OVER && best != savedBest) {
+      saveBest(BEST, best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest(BEST, best);
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -1349,6 +1459,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_SNAKE) {
     playSnake();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_BREAKBRICK) {
+    playBreakBrick();
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_CONNECT4) {
     playConnect4();
