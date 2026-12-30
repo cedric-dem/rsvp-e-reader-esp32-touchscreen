@@ -21,6 +21,7 @@
 #include "board.h"
 #include "book_reader.h"
 #include "game_2048.h"
+#include "game_blackjack.h"
 #include "game_breakbrick.h"
 #include "game_chess.h"
 #include "game_connect4.h"
@@ -96,9 +97,9 @@ enum { MAIN_BROWSE, MAIN_GAMES, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
 enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
 
 // Games, in the order of the screen. Their names are the same in all languages.
-const char *const GAMES[] = {"2048", "Break-brick", "Chess", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
+const char *const GAMES[] = {"2048", "Blackjack", "Break-brick", "Chess", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CHESS = 2, GAME_CONNECT4 = 3, GAME_FLAPPY = 4, GAME_MOLE = 5, GAME_PAINT = 6, GAME_PINBALL = 7, GAME_RALLY = 8, GAME_SNAKE = 9, GAME_STARFALL = 10, GAME_STONES = 11;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BLACKJACK = 1, GAME_BREAKBRICK = 2, GAME_CHESS = 3, GAME_CONNECT4 = 4, GAME_FLAPPY = 5, GAME_MOLE = 6, GAME_PAINT = 7, GAME_PINBALL = 8, GAME_RALLY = 9, GAME_SNAKE = 10, GAME_STARFALL = 11, GAME_STONES = 12;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -114,6 +115,8 @@ struct Language {
   const char *loading;
   const char *score, *bestScore, *gameOver, *gameWon, *playAgain, *exitGame;
   const char *you, *computer, *gameDraw, *check;
+  const char *chips, *bet, *dealer, *handLost;
+  const char *betHelp[2], *cardHelp[3];
   const char *reasons[REASON_COUNT];
 };
 
@@ -126,6 +129,8 @@ const Language LANGUAGES[] = {
    "Loading...",
    "Score", "Best", "Game over", "You win!", "Swipe: new game", "BOOT: exit",
    "You", "Computer", "Draw", "Check!",
+   "Chips", "Bet", "Dealer", "You lose",
+   {"Left / right: bet", "Up: deal"}, {"Right: card", "Left: stand", "Up: double"},
    {"The file cannot be read from the SD card. Is the card still in place?",
     "This is not a JPEG file, despite its name. Convert it to JPEG.",
     "Progressive JPEG: not supported. Save it again as a baseline JPEG.",
@@ -147,6 +152,8 @@ const Language LANGUAGES[] = {
    "Chargement...",
    "Score", "Record", "Perdu !", "Gagné !", "Glisser : rejouer", "BOOT : quitter",
    "Vous", "Ordinateur", "Égalité", "Échec !",
+   "Jetons", "Mise", "Banque", "Perdu !",
+   {"Gauche / droite : mise", "Haut : jouer"}, {"Droite : carte", "Gauche : rester", "Haut : doubler"},
    {"Lecture du fichier impossible. La carte SD est-elle toujours en place ?",
     "Ce n'est pas un fichier JPEG, malgré son nom. Convertissez-le en JPEG.",
     "JPEG progressif : non géré. Réenregistrez-le en JPEG standard (baseline).",
@@ -168,6 +175,8 @@ const Language LANGUAGES[] = {
    "Cargando...",
    "Puntos", "Récord", "Fin del juego", "¡Has ganado!", "Deslizar: otra vez", "BOOT: salir",
    "Tú", "Ordenador", "Empate", "¡Jaque!",
+   "Fichas", "Apuesta", "Banca", "Has perdido",
+   {"Izq. / der.: apuesta", "Arriba: jugar"}, {"Derecha: carta", "Izquierda: plantarse", "Arriba: doblar"},
    {"No se puede leer el archivo. ¿Sigue la tarjeta SD en su sitio?",
     "No es un archivo JPEG, a pesar de su nombre. Conviértalo a JPEG.",
     "JPEG progresivo: no compatible. Guárdelo de nuevo como JPEG estándar (baseline).",
@@ -1226,6 +1235,135 @@ void playConnect4() {
     const bool humanPlays = !over && game.player == Connect4::HUMAN;
     drawConnect4(game, selected, humanPlays ? Connect4::ROWS : -1, wins, over);
   }
+}
+
+// ---------- Blackjack ----------
+
+// Pictures of the suits. One bit for each pixel.
+const int SUIT_SIZE = 9;
+const uint16_t SUITS[Blackjack::SUITS][SUIT_SIZE] = {
+  {0b000000000, 0b011000110, 0b111101111, 0b111111111, 0b111111111, 0b011111110, 0b001111100, 0b000111000, 0b000010000},  // hearts
+  {0b000010000, 0b000111000, 0b001111100, 0b011111110, 0b111111111, 0b011111110, 0b001111100, 0b000111000, 0b000010000},  // diamonds
+  {0b000111000, 0b001111100, 0b001111100, 0b010111010, 0b111010111, 0b111111111, 0b111010111, 0b000010000, 0b000111000},  // clubs
+  {0b000010000, 0b000111000, 0b001111100, 0b011111110, 0b111111111, 0b111111111, 0b011010110, 0b000010000, 0b000111000},  // spades
+};
+const int CARD_WIDTH = 26, CARD_HEIGHT = 38;
+
+// Draws the cards of a hand from left to right; many cards overlap. The ranks are drawn in the canvas, for paintLayer().
+void drawHand(const Blackjack::Hand &hand, int top, bool hideSecond) {
+  static const char *const RANKS[Blackjack::RANKS] = {"A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"};
+  const Theme &colors = THEMES[theme];
+  if (hand.count == 0) return;
+  const int step = hand.count == 1 ? 0 : min(CARD_WIDTH + 3, (GAME_BOARD - 6 - CARD_WIDTH) / (hand.count - 1));
+  int left = GAME_LEFT + (GAME_BOARD - CARD_WIDTH - step * (hand.count - 1)) / 2;
+  u8g2_SetFont(&canvas, u8g2_font_helvB12_tf);
+  for (int i = 0; i < hand.count; i++, left += step) {
+    // The border separates the cards that overlap
+    fillBox(left - 1, top - 1, CARD_WIDTH + 2, CARD_HEIGHT + 2, colors.base);
+    fillBox(left, top, CARD_WIDTH, CARD_HEIGHT, colors.accent);
+    if (hideSecond && i == 1) {
+      fillBox(left + 3, top + 3, CARD_WIDTH - 6, CARD_HEIGHT - 6, mixColors(colors.surface, colors.accent, 40));
+      continue;
+    }
+    u8g2_DrawUTF8(&canvas, left + 2, top + 16, RANKS[hand.cards[i] % Blackjack::RANKS]);
+    const uint16_t *suit = SUITS[hand.cards[i] / Blackjack::RANKS];
+    for (int y = 0; y < SUIT_SIZE; y++) {
+      for (int x = 0; x < SUIT_SIZE; x++) {
+        if (suit[y] >> (SUIT_SIZE - 1 - x) & 1) pixels[(top + 24 + y) * WIDTH + left + 2 + x] = toScreenColor(colors.base);
+      }
+    }
+  }
+}
+
+void drawBlackjack(const Blackjack &game) {
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const bool hidden = game.state == Blackjack::PLAYING, finished = game.state == Blackjack::FINISHED;
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  fillBox(GAME_LEFT, GAME_TOP, GAME_BOARD, GAME_BOARD, colors.surface);
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawHand(game.dealer, GAME_TOP + 4, hidden);
+  drawHand(game.player, GAME_TOP + GAME_BOARD - 4 - CARD_HEIGHT, false);
+  paintLayer(colors.base);
+
+  // The totals next to the cards, and what the swipes do between them
+  auto drawLine = [&](int y, const uint8_t *font, const String &text) {
+    u8g2_SetFont(&canvas, font);
+    String shown = fitText(text, GAME_BOARD - 6);
+    u8g2_DrawUTF8(&canvas, GAME_LEFT + (GAME_BOARD - u8g2_GetUTF8Width(&canvas, shown.c_str())) / 2, GAME_TOP + y, shown.c_str());
+  };
+  if (game.state == Blackjack::BETTING) {
+    drawLine(76, u8g2_font_helvR10_tf, lang.betHelp[0]);
+    drawLine(92, u8g2_font_helvR10_tf, lang.betHelp[1]);
+  } else {
+    Blackjack::Hand shown = game.dealer;
+    if (hidden) shown.count = 1;
+    drawLine(56, u8g2_font_helvB10_tf, String(lang.dealer) + lang.separator + shown.total());
+    drawLine(109, u8g2_font_helvB10_tf, String(lang.you) + lang.separator + game.player.total());
+  }
+  if (game.state == Blackjack::PLAYING) {
+    drawLine(70, u8g2_font_helvR08_tf, lang.cardHelp[0]);
+    drawLine(82, u8g2_font_helvR08_tf, lang.cardHelp[1]);
+    if (game.canDouble()) drawLine(94, u8g2_font_helvR08_tf, lang.cardHelp[2]);
+  }
+
+  const char *status = "";
+  if (game.isBroke()) status = lang.gameOver;
+  else if (finished && game.result == Blackjack::LOST) status = lang.handLost;
+  else if (finished && game.result == Blackjack::DRAW) status = lang.gameDraw;
+  else if (finished && game.result == Blackjack::WON) status = lang.gameWon;
+  else if (finished) status = "Blackjack!";
+  drawGameSide(GAMES[GAME_BLACKJACK], lang.chips, game.chips, lang.bet, game.bet, status, finished);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays against the dealer until the BOOT button is pressed. Swipe left or right to change the bet, up to deal;
+// then right to take a card, left to stand, up to double. The chips are kept for the next time.
+void playBlackjack() {
+  const uint32_t DEALER_MS = 700;  // between two cards of the dealer
+  const char *const CHIPS = "chips";
+  const uint32_t savedChips = loadBest(CHIPS);
+  // New chips the first time, or after losing them all
+  Blackjack game(savedChips > 0 ? savedChips : Blackjack::START_CHIPS);
+  uint32_t lastTime = 0;
+
+  drawBlackjack(game);
+  while (!isBootPressed()) {
+    if (game.state == Blackjack::DEALER_TURN) {
+      if (millis() - lastTime < DEALER_MS) {
+        delay(5);
+        continue;
+      }
+      game.playDealer();
+      lastTime = millis();
+      if (game.state == Blackjack::FINISHED) xQueueReset(swipeQueue);
+      drawBlackjack(game);
+      continue;
+    }
+
+    Swipe swipe = nextSwipe(20);  // short, to notice the button
+    if (swipe == SWIPE_NONE) continue;
+    if (game.state == Blackjack::FINISHED) {
+      if (millis() - lastTime < RESTART_DELAY_MS) continue;
+      if (game.isBroke()) game = Blackjack();
+      else game.nextHand();
+    } else if (game.state == Blackjack::BETTING) {
+      if (swipe == SWIPE_LEFT) game.changeBet(-1);
+      else if (swipe == SWIPE_RIGHT) game.changeBet(1);
+      else if (swipe == SWIPE_UP) game.deal(esp_random());
+    } else {
+      if (swipe == SWIPE_RIGHT) game.takeCard();
+      else if (swipe == SWIPE_LEFT) game.stand();
+      else if (swipe == SWIPE_UP && game.canDouble()) game.doubleBet();
+    }
+    lastTime = millis();
+    drawBlackjack(game);
+  }
+  // The bet of an unfinished hand is lost
+  if ((uint32_t)game.chips != savedChips) saveBest(CHIPS, game.chips);
 }
 
 // ---------- Chess ----------
@@ -2348,6 +2486,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_CHESS) {
     playChess();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_BLACKJACK) {
+    playBlackjack();
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_FLAPPY) {
     playFlappy();
