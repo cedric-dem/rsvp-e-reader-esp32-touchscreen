@@ -2393,21 +2393,20 @@ void drawMaze(const Maze &game, uint32_t seconds, uint32_t best) {
   sendPixels();
 }
 
-// Plays until the BOOT button is pressed. A swipe makes the player run up to the next choice.
-// The mazes get larger and larger. The time starts with the first swipe.
+// Plays until the BOOT button is pressed. Each swipe moves the player by one cell.
+// The mazes get larger and larger. The time starts with the first move.
 void playMaze() {
-  const uint32_t STEP_MS = 35;
   int level = 0;
   Maze game(level, esp_random());
   auto bestKey = [&]() { return String("bestMaze") + game.size; };
   uint32_t best = loadBest(bestKey().c_str());
-  uint32_t startTime = 0, lastStep = 0, seconds = 0;
+  uint32_t startTime = 0, endTime = 0, seconds = 0;
   bool started = false;
 
   drawMaze(game, seconds, best);
   while (!isBootPressed()) {
     if (game.isSolved()) {
-      if (nextSwipe(20) == SWIPE_NONE || millis() - lastStep < RESTART_DELAY_MS) continue;
+      if (nextSwipe(20) == SWIPE_NONE || millis() - endTime < RESTART_DELAY_MS) continue;
       level = min(level + 1, Maze::LEVELS - 1);
       game = Maze(level, esp_random());
       best = loadBest(bestKey().c_str());
@@ -2417,27 +2416,17 @@ void playMaze() {
       continue;
     }
 
+    Swipe swipe = nextSwipe(20);  // short, to notice the button
     bool changed = false;
-    if (game.direction == Maze::NOWHERE) {
-      Swipe swipe = nextSwipe(20);  // short, to notice the button
-      int side = Maze::NOWHERE;
-      if (swipe == SWIPE_RIGHT) side = Maze::RIGHT;
-      else if (swipe == SWIPE_DOWN) side = Maze::DOWN;
-      else if (swipe == SWIPE_LEFT) side = Maze::LEFT;
-      else if (swipe == SWIPE_UP) side = Maze::UP;
-      if (side != Maze::NOWHERE && !started) {
-        started = true;
-        startTime = millis();
-      }
-      if (side != Maze::NOWHERE) game.run(side);
-    } else if (millis() - lastStep >= STEP_MS) {
-      // The swipes made during a run wait for its end
-      lastStep = millis();
-      game.step();
-      changed = true;
-    } else {
-      delay(2);
+    if (swipe == SWIPE_RIGHT) changed = game.move(Maze::RIGHT);
+    else if (swipe == SWIPE_DOWN) changed = game.move(Maze::DOWN);
+    else if (swipe == SWIPE_LEFT) changed = game.move(Maze::LEFT);
+    else if (swipe == SWIPE_UP) changed = game.move(Maze::UP);
+    if (changed && !started) {
+      started = true;
+      startTime = millis();
     }
+    if (game.isSolved()) endTime = millis();
 
     const uint32_t newSeconds = started ? (millis() - startTime) / 1000 : 0;
     if (newSeconds != seconds) {

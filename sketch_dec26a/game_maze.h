@@ -10,15 +10,13 @@ struct Maze {
   static constexpr int SIZES[LEVELS] = {7, 11, 14, 22};  // cells on each side
   static const int MAX_SIZE = 22;
 
-  enum Direction { RIGHT, DOWN, LEFT, UP, NOWHERE };
-  enum Result { MOVED, STOPPED, SOLVED };
+  enum Direction { RIGHT, DOWN, LEFT, UP };
 
   int size;
   uint8_t exits[MAX_SIZE][MAX_SIZE] = {};  // one bit for each open direction
   bool visited[MAX_SIZE][MAX_SIZE] = {};   // by the player
   int startRow, endRow;  // in the first and the last column
   int column = 0, row;   // of the player
-  int direction = NOWHERE;
 
   // The same seed gives the same maze
   constexpr Maze(int level = 0, uint32_t seed = 0)
@@ -32,30 +30,13 @@ struct Maze {
   constexpr bool isOpen(int x, int y, int side) const { return exits[y][x] >> side & 1; }
   constexpr bool isSolved() const { return column == size - 1 && row == endRow; }
 
-  // Starts to run. Returns false if there is a wall.
-  constexpr bool run(int side) {
+  // Moves the player by one cell. Returns false if there is a wall.
+  constexpr bool move(int side) {
     if (!isOpen(column, row, side)) return false;
-    direction = side;
-    return true;
-  }
-
-  // Moves by one cell. The player follows the corridor and its turns, up to the next choice, dead end, or the end.
-  constexpr Result step() {
-    column += DX[direction];
-    row += DY[direction];
+    column += DX[side];
+    row += DY[side];
     visited[row][column] = true;
-    const int back = opposite(direction);
-    direction = NOWHERE;
-    if (isSolved()) return SOLVED;
-    int choices = 0, next = NOWHERE;
-    for (int side = 0; side < 4; side++) {
-      if (side == back || !isOpen(column, row, side)) continue;
-      choices++;
-      next = side;
-    }
-    if (choices != 1) return STOPPED;
-    direction = next;
-    return MOVED;
+    return true;
   }
 
 private:
