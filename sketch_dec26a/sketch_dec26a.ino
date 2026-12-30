@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4 and Snake exist for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird and Snake exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -23,6 +23,7 @@
 #include "game_2048.h"
 #include "game_breakbrick.h"
 #include "game_connect4.h"
+#include "game_flappy.h"
 #include "game_snake.h"
 #include "image_decoder.h"
 
@@ -90,7 +91,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_SNAKE = 8;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_SNAKE = 8;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -1326,6 +1327,93 @@ void playBreakBrick() {
   if (best != savedBest) saveBest(BEST, best);
 }
 
+// ---------- Flappy Bird ----------
+
+void drawFlappy(const FlappyBird &game, uint32_t best, bool over) {
+  static_assert(FlappyBird::SIZE == GAME_BOARD);
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const uint32_t pipeColor = mixColors(colors.surface, colors.accent, 45);
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  fillBox(GAME_LEFT, GAME_TOP, GAME_BOARD, GAME_BOARD, mixColors(colors.base, colors.surface, 60));
+  for (const FlappyBird::Pipe &pipe : game.pipes) {
+    // Only the part inside the board
+    const int x = pipe.x / FlappyBird::UNIT;
+    const int left = max(x, 0), right = min(x + FlappyBird::PIPE_WIDTH, GAME_BOARD);
+    if (left >= right) continue;
+    const int gapBottom = pipe.gapTop + FlappyBird::GAP;
+    fillBox(GAME_LEFT + left, GAME_TOP, right - left, pipe.gapTop, pipeColor);
+    fillBox(GAME_LEFT + left, GAME_TOP + gapBottom, right - left, GAME_BOARD - gapBottom, pipeColor);
+  }
+
+  // The bird: a disc with a beak and an eye
+  const int birdLeft = GAME_LEFT + FlappyBird::BIRD_LEFT, birdTop = GAME_TOP + game.birdTop();
+  fillDisc(birdLeft, birdTop, FlappyBird::BIRD, colors.accent);
+  fillBox(birdLeft + FlappyBird::BIRD - 1, birdTop + 5, 4, 3, colors.accent);
+  fillBox(birdLeft + 7, birdTop + 3, 2, 2, colors.base);
+
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_FLAPPY], lang.score, game.score, lang.bestScore, best, over ? lang.gameOver : "", over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays until the BOOT button is pressed. Swipe up to push the bird up; it waits for a first swipe.
+void playFlappy() {
+  const uint32_t FRAME_MS = 25;
+  const uint32_t MAX_FRAME_MS = 100;  // a longer frame slows the game down rather than making the bird jump
+  const char *const BEST = "bestFlappy";
+  enum { WAITING, RUNNING, OVER } state = WAITING;
+  FlappyBird game(random(FlappyBird::GAP_POSITIONS));
+  uint32_t best = loadBest(BEST), savedBest = best;
+  uint32_t lastFrame = 0, overTime = 0;
+  uint32_t late = 0;  // time not played yet, in ms
+
+  drawFlappy(game, best, false);
+  while (!isBootPressed()) {
+    if (state != RUNNING) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (swipe == SWIPE_NONE) continue;
+      if (state == WAITING) {
+        if (swipe != SWIPE_UP) continue;
+        game.flap();
+        late = 0;
+        lastFrame = millis();
+        state = RUNNING;
+      } else if (millis() - overTime >= RESTART_DELAY_MS) {
+        game = FlappyBird(random(FlappyBird::GAP_POSITIONS));
+        state = WAITING;
+        drawFlappy(game, best, false);
+      }
+      continue;
+    }
+
+    delay(1);  // lets the other tasks run, even if drawing takes the whole frame
+    const uint32_t elapsed = millis() - lastFrame;
+    if (elapsed < FRAME_MS) continue;
+    lastFrame += elapsed;
+    for (Swipe swipe = nextSwipe(0); swipe != SWIPE_NONE; swipe = nextSwipe(0)) {
+      if (swipe == SWIPE_UP) game.flap();
+    }
+
+    late += min(elapsed, MAX_FRAME_MS);
+    for (; late >= FlappyBird::STEP_MS && state == RUNNING; late -= FlappyBird::STEP_MS) {
+      if (game.step(random(FlappyBird::GAP_POSITIONS)) != FlappyBird::DIED) continue;
+      state = OVER;
+      overTime = millis();
+    }
+    best = max(best, (uint32_t)game.score);
+    drawFlappy(game, best, state == OVER);
+    if (state == OVER && best != savedBest) {
+      saveBest(BEST, best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest(BEST, best);
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -1465,6 +1553,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_CONNECT4) {
     playConnect4();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_FLAPPY) {
+    playFlappy();
     drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
