@@ -8,13 +8,13 @@
 
 struct StoneDrop {
   static const int COLUMNS = 8, ROWS = 13;
-  static const int BOX = 3;  // a block fits in a square of this size
-  static const int BLOCKS = 6;
+  static const int BOX = 4;  // a block fits in a square of this size
+  static const int BLOCKS = 7;
   static const int SLOWEST_MS = 800, FASTEST_MS = 250, FASTER_MS = 50;  // time to fall by one row, FASTER_MS is removed at each level
   static const int DROP_MS = 25;                                        // same, during a fast descent
   static const int ROWS_PER_LEVEL = 8;
 
-  // One bit for each cell of the box, from the top left one (1) to the bottom right one (256)
+  // One bit for each cell of the box, from the top left one (1) to the bottom right one (32768)
   static constexpr int SHAPES[BLOCKS] = {
     0b0000000011110000,  // I (line)
     0b0000000001100110,  // O (square)
@@ -24,7 +24,7 @@ struct StoneDrop {
     0b0000000011100010,  // J
     0b0000000011101000,  // L
   };
-  static constexpr int CHANCES[BLOCKS] = {15, 22, 25, 18, 10, 10};  // percent
+  static constexpr int CHANCES[BLOCKS] = {14, 14, 14, 14, 14, 15, 15};  // percent
 
   enum Result { MOVED, LANDED, BREAKING, LOST };
 
@@ -57,18 +57,20 @@ struct StoneDrop {
     return true;
   }
 
-  // A quarter turn clockwise. Near a wall or a stone, the block can move by one column to have enough room.
+  // A quarter turn clockwise. Near a wall or a stone, the block can move by one or two columns to have enough room.
   constexpr bool rotate() {
     if (kind == SQUARE) return false;
+    // The line turns in the whole box, the others in the 3 x 3 cells at its top right
+    const int size = kind == LINE ? BOX : BOX - 1, left = BOX - size;
     int turned = 0;
-    for (int y = 0; y < BOX; y++) {
-      for (int x = 0; x < BOX; x++) {
-        if (hasStone(shape, x, y)) turned |= 1 << (x * BOX + BOX - 1 - y);
+    for (int y = 0; y < size; y++) {
+      for (int x = 0; x < size; x++) {
+        if (hasStone(shape, left + x, y)) turned |= 1 << (x * BOX + left + size - 1 - y);
       }
     }
     // Or down by one row, at the top of the board
     for (int down : {0, 1}) {
-      for (int shift : {0, -1, 1}) {
+      for (int shift : {0, -1, 1, -2, 2}) {
         if (!fits(turned, column + shift, row + down)) continue;
         shape = turned;
         column += shift;
@@ -140,7 +142,7 @@ struct StoneDrop {
   }
 
 private:
-  static const int SQUARE = 3;  // position in SHAPES
+  static const int LINE = 0, SQUARE = 1;  // positions in SHAPES
 
   uint32_t randomState;
 
@@ -168,7 +170,7 @@ private:
     nextKind = randomKind();
     shape = SHAPES[kind];
     column = (COLUMNS - BOX) / 2;
-    row = (shape & 0b111) != 0 ? 0 : -1;  // the first row of the box can be empty
+    row = (shape & 0b1111) != 0 ? 0 : -1;  // the first row of the box can be empty
     return fits(shape, column, row);
   }
 
