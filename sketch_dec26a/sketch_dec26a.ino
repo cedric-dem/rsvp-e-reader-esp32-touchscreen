@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush, Paint Run, Pinball, Rally, Snake and Starfall exist for now.
+// Games : swipes to play, BOOT button = back to the menu
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -30,6 +30,7 @@
 #include "game_pong.h"
 #include "game_snake.h"
 #include "game_spaceinvader.h"
+#include "game_tetris.h"
 #include "image_decoder.h"
 
 const int WIDTH = 320;
@@ -96,7 +97,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_PINBALL = 6, GAME_RALLY = 7, GAME_SNAKE = 8, GAME_STARFALL = 9;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_PINBALL = 6, GAME_RALLY = 7, GAME_SNAKE = 8, GAME_STARFALL = 9, GAME_STONES = 10;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -1946,6 +1947,105 @@ void playStarfall() {
   if (best != savedBest) saveBest(BEST, best);
 }
 
+// ---------- Stone Drop ----------
+
+void drawStones(const StoneDrop &game, uint32_t best, bool over) {
+  const int CELL = 12, NEXT_CELL = 7, NEXT_TOP = 107;
+  static_assert(StoneDrop::ROWS * CELL == GAME_BOARD);
+  const int boardWidth = StoneDrop::COLUMNS * CELL, boardLeft = GAME_LEFT + (GAME_BOARD - boardWidth) / 2;
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const uint32_t background = mixColors(colors.base, colors.surface, 60);
+  // Each kind of block has its own shade
+  auto stoneColor = [&](int kind) { return mixColors(colors.surface, colors.accent, 40 + kind * 9); };
+  auto drawStone = [&](int column, int row, uint32_t rgb) {
+    fillTile(boardLeft + column * CELL, GAME_TOP + row * CELL, CELL - 1, rgb);
+  };
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  fillBox(boardLeft, GAME_TOP, boardWidth, GAME_BOARD, background);
+  for (int row = 0; row < StoneDrop::ROWS; row++) {
+    const bool full = game.isFull(row);  // about to break
+    for (int column = 0; column < StoneDrop::COLUMNS; column++) {
+      const int cell = game.cells[row][column];
+      if (cell != 0) drawStone(column, row, full ? colors.accent : stoneColor(cell - 1));
+    }
+  }
+
+  // The falling block, and a hint of where it will land. There is no block while rows break.
+  const int landing = game.shape != 0 && !over ? game.landingRow() : 0;
+  for (bool hint : {true, false}) {
+    for (int y = 0; y < StoneDrop::BOX && !over; y++) {
+      for (int x = 0; x < StoneDrop::BOX; x++) {
+        if (!StoneDrop::hasStone(game.shape, x, y)) continue;
+        if (hint) drawStone(game.column + x, landing + y, mixColors(background, colors.accent, 15));
+        else drawStone(game.column + x, game.row + y, colors.accent);
+      }
+    }
+  }
+  // The next block, in place of the status
+  const int nextLeft = (GAME_LEFT - StoneDrop::BOX * NEXT_CELL) / 2;
+  for (int y = 0; y < StoneDrop::BOX && !over; y++) {
+    for (int x = 0; x < StoneDrop::BOX; x++) {
+      if (!StoneDrop::hasStone(StoneDrop::SHAPES[game.nextKind], x, y)) continue;
+      fillBox(nextLeft + x * NEXT_CELL, NEXT_TOP + y * NEXT_CELL, NEXT_CELL - 1, NEXT_CELL - 1, stoneColor(game.nextKind));
+    }
+  }
+
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_STONES], lang.score, game.score, lang.bestScore, best, over ? lang.gameOver : "", over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays until the BOOT button is pressed. Swipe left or right to move the block, up to turn it, down for a fast descent.
+void playStones() {
+  const uint32_t BREAK_MS = 250;  // the full rows are shown before they break
+  const char *const BEST = "bestStones";
+  enum { PLAYING, BREAKING, OVER } state = PLAYING;
+  StoneDrop game(esp_random());
+  uint32_t best = loadBest(BEST), savedBest = best;
+  uint32_t lastChange = millis();
+
+  drawStones(game, best, false);
+  while (!isBootPressed()) {
+    if (state == OVER) {
+      if (nextSwipe(20) == SWIPE_NONE || millis() - lastChange < RESTART_DELAY_MS) continue;
+      game = StoneDrop(esp_random());
+      state = PLAYING;
+      lastChange = millis();
+      drawStones(game, best, false);
+      continue;
+    }
+
+    // During a break, the swipes wait for the next block
+    if (state == PLAYING) {
+      Swipe swipe = nextSwipe(5);  // short, for the fast descent
+      bool changed = false;
+      if (swipe == SWIPE_LEFT) changed = game.moveBlock(-1);
+      else if (swipe == SWIPE_RIGHT) changed = game.moveBlock(1);
+      else if (swipe == SWIPE_UP) changed = game.rotate();
+      else if (swipe == SWIPE_DOWN) game.drop();
+      if (changed) drawStones(game, best, false);
+    } else {
+      delay(5);
+    }
+    if (millis() - lastChange < (state == BREAKING ? BREAK_MS : (uint32_t)game.fallMs())) continue;
+    lastChange = millis();
+
+    const StoneDrop::Result result = state == BREAKING ? game.breakRows() : game.fall();
+    state = result == StoneDrop::LOST ? OVER : result == StoneDrop::BREAKING ? BREAKING : PLAYING;
+    best = max(best, (uint32_t)game.score);
+    drawStones(game, best, state == OVER);
+    if (state == OVER && best != savedBest) {
+      saveBest(BEST, best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest(BEST, best);
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -2104,6 +2204,9 @@ void onSwipeRight() {
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_STARFALL) {
     playStarfall();
     drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_STONES) {
+    playStones();
+    drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
     menu = &optionsMenu;
@@ -2127,7 +2230,7 @@ void onSwipeRight() {
     drawMenu();
     saveSettings();
   }
-  // TODO: Shutdown and the other games do nothing for now
+  // TODO: Shutdown does nothing for now
 }
 
 // Swipe left: back to the parent folder, or to the main menu
