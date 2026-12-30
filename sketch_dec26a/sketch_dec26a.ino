@@ -1424,7 +1424,7 @@ void playFlappy() {
 
 void drawMole(const MoleRush &game, uint32_t best) {
   static_assert(MoleRush::SIZE <= GAME_BOARD);
-  const int CELL = MoleRush::CELL, MOLE = MoleRush::MOLE, SNACK = 7;
+  const int CELL = MoleRush::CELL, MOLE = MoleRush::MOLE;
   const int boardLeft = GAME_LEFT + (GAME_BOARD - MoleRush::SIZE) / 2, boardTop = GAME_TOP + (GAME_BOARD - MoleRush::SIZE) / 2;
   const Language &lang = LANGUAGES[language];
   const Theme &colors = THEMES[theme];
@@ -1437,30 +1437,24 @@ void drawMole(const MoleRush &game, uint32_t best) {
 
   std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
   for (int row = 0; row < MoleRush::ROWS; row++) {
-    const MoleRush::Lane &lane = MoleRush::LANES[row];
-    const int y = row * CELL;
+    const MoleRush::Lane &lane = game.lanes[row];
+    const int y = (MoleRush::ROWS - 1 - row) * CELL;
     // The safe rows are brighter
     drawPart(0, y, MoleRush::SIZE, CELL, mixColors(colors.base, colors.surface, lane.count > 0 ? 40 : 100));
     for (int i = 0; i < lane.count; i++) {
       // A mower: its body, and its blades in front
-      const int x = game.mowerLeft(row, i), blades = 4;
+      const int x = lane.mowerLeft(i), blades = 4;
       drawPart(x, y + 3, lane.length, CELL - 6, mixColors(colors.surface, colors.accent, 45));
       drawPart(lane.speed > 0 ? x + lane.length - blades : x, y + 1, blades, CELL - 2, mixColors(colors.surface, colors.accent, 70));
     }
   }
 
-  if (!game.carrying) {
-    fillDisc(boardLeft + game.snack * CELL + (CELL - SNACK) / 2, boardTop + (CELL - SNACK) / 2, SNACK, colors.accent);
-  }
-  // The mole has two eyes, or the snack on its back
-  const int moleLeft = boardLeft + game.column * CELL + (CELL - MOLE) / 2, moleTop = boardTop + game.row * CELL + (CELL - MOLE) / 2;
+  // The mole, with its two eyes
+  const int moleLeft = boardLeft + game.column * CELL + (CELL - MOLE) / 2;
+  const int moleTop = boardTop + (MoleRush::ROWS - 1 - game.row) * CELL + (CELL - MOLE) / 2;
   fillDisc(moleLeft, moleTop, MOLE, colors.accent);
-  if (game.carrying) {
-    fillDisc(moleLeft + (MOLE - SNACK) / 2, moleTop + (MOLE - SNACK) / 2, SNACK, colors.base);
-  } else {
-    fillBox(moleLeft + 3, moleTop + 4, 2, 2, colors.base);
-    fillBox(moleLeft + MOLE - 5, moleTop + 4, 2, 2, colors.base);
-  }
+  fillBox(moleLeft + 3, moleTop + 4, 2, 2, colors.base);
+  fillBox(moleLeft + MOLE - 5, moleTop + 4, 2, 2, colors.base);
   if (!over) drawLives(game.lives, MoleRush::LIVES);
 
   u8g2_ClearBuffer(&canvas);
@@ -1470,14 +1464,14 @@ void drawMole(const MoleRush &game, uint32_t best) {
   sendPixels();
 }
 
-// Plays until the BOOT button is pressed. Each swipe moves the mole by one cell.
+// Plays until the BOOT button is pressed. Each swipe moves the mole by one cell; the score is the distance upwards.
 void playMole() {
   const uint32_t FRAME_MS = 25;
   const uint32_t MAX_FRAME_MS = 100;  // a longer frame slows the game down rather than making the mowers jump
   const uint32_t HIT_DELAY_MS = 700;  // to see what happened
-  const char *const BEST = "bestMole";
+  const char *const BEST = "bestMoleRun";
   enum { RUNNING, STOPPED, OVER } state = RUNNING;
-  MoleRush game(random(MoleRush::COLUMNS));
+  MoleRush game(esp_random());
   uint32_t best = loadBest(BEST), savedBest = best;
   uint32_t lastFrame = millis(), stopTime = 0;
   uint32_t late = 0;  // time not played yet, in ms
@@ -1488,10 +1482,10 @@ void playMole() {
       Swipe swipe = nextSwipe(20);  // short, to notice the button
       if (state == STOPPED) {
         if (millis() - stopTime < HIT_DELAY_MS) continue;
-        game.goHome();
+        game.goToSafety();
       } else {
         if (swipe == SWIPE_NONE || millis() - stopTime < RESTART_DELAY_MS) continue;
-        game = MoleRush(random(MoleRush::COLUMNS));
+        game = MoleRush(esp_random());
       }
       xQueueReset(swipeQueue);
       late = 0;
@@ -1511,7 +1505,7 @@ void playMole() {
 
     late += min(elapsed, MAX_FRAME_MS);
     for (; late >= MoleRush::STEP_MS && state == RUNNING; late -= MoleRush::STEP_MS) {
-      if (game.step(random(MoleRush::COLUMNS)) != MoleRush::HIT) continue;
+      if (game.step() != MoleRush::HIT) continue;
       state = game.lives == 0 ? OVER : STOPPED;
       stopTime = millis();
     }
