@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird and Snake exist for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush and Snake exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -24,6 +24,7 @@
 #include "game_breakbrick.h"
 #include "game_connect4.h"
 #include "game_flappy.h"
+#include "game_mole.h"
 #include "game_snake.h"
 #include "image_decoder.h"
 
@@ -89,9 +90,9 @@ enum { MAIN_BROWSE, MAIN_GAMES, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
 enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
 
 // Games, in the order of the screen. Their names are the same in all languages.
-const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
+const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Mole Rush", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_SNAKE = 8;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_SNAKE = 8;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -1232,9 +1233,18 @@ void fillBox(int left, int top, int width, int height, uint32_t rgb) {
   }
 }
 
+// Draws the lives in place of the status of a game: one disc for each
+void drawLives(int lives, int maxLives) {
+  const int LIFE = 10, LIFE_GAP = 6, LIFE_TOP = 113;
+  const Theme &colors = THEMES[theme];
+  const int left = (GAME_LEFT - maxLives * (LIFE + LIFE_GAP) + LIFE_GAP) / 2;
+  for (int i = 0; i < maxLives; i++) {
+    fillDisc(left + i * (LIFE + LIFE_GAP), LIFE_TOP, LIFE, i < lives ? colors.accent : colors.surface);
+  }
+}
+
 void drawBreakBrick(const BreakBrick &game, uint32_t best) {
   static_assert(BreakBrick::SIZE == GAME_BOARD);
-  const int LIFE = 10, LIFE_GAP = 6, LIFE_TOP = 113;
   const Language &lang = LANGUAGES[language];
   const Theme &colors = THEMES[theme];
   const bool over = game.lives == 0;
@@ -1253,11 +1263,7 @@ void drawBreakBrick(const BreakBrick &game, uint32_t best) {
   fillBox(GAME_LEFT + game.paddle, GAME_TOP + BreakBrick::PADDLE_TOP, BreakBrick::PADDLE_WIDTH, BreakBrick::PADDLE_HEIGHT, colors.accent);
   fillDisc(GAME_LEFT + game.ballLeft(), GAME_TOP + game.ballTop(), BreakBrick::BALL, colors.accent);
 
-  // The lives, in place of the status: one disc for each ball left
-  const int livesLeft = (GAME_LEFT - BreakBrick::LIVES * (LIFE + LIFE_GAP) + LIFE_GAP) / 2;
-  for (int i = 0; i < BreakBrick::LIVES && !over; i++) {
-    fillDisc(livesLeft + i * (LIFE + LIFE_GAP), LIFE_TOP, LIFE, i < game.lives ? colors.accent : colors.surface);
-  }
+  if (!over) drawLives(game.lives, BreakBrick::LIVES);
 
   u8g2_ClearBuffer(&canvas);
   u8g2_SetDrawColor(&canvas, 1);
@@ -1414,6 +1420,111 @@ void playFlappy() {
   if (best != savedBest) saveBest(BEST, best);
 }
 
+// ---------- Mole Rush ----------
+
+void drawMole(const MoleRush &game, uint32_t best) {
+  static_assert(MoleRush::SIZE <= GAME_BOARD);
+  const int CELL = MoleRush::CELL, MOLE = MoleRush::MOLE, SNACK = 7;
+  const int boardLeft = GAME_LEFT + (GAME_BOARD - MoleRush::SIZE) / 2, boardTop = GAME_TOP + (GAME_BOARD - MoleRush::SIZE) / 2;
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const bool over = game.lives == 0;
+  // Draws the part of a rectangle that is inside the board
+  auto drawPart = [&](int x, int y, int width, int height, uint32_t rgb) {
+    const int left = max(x, 0), right = min(x + width, MoleRush::SIZE);
+    if (left < right) fillBox(boardLeft + left, boardTop + y, right - left, height, rgb);
+  };
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  for (int row = 0; row < MoleRush::ROWS; row++) {
+    const MoleRush::Lane &lane = MoleRush::LANES[row];
+    const int y = row * CELL;
+    // The safe rows are brighter
+    drawPart(0, y, MoleRush::SIZE, CELL, mixColors(colors.base, colors.surface, lane.count > 0 ? 40 : 100));
+    for (int i = 0; i < lane.count; i++) {
+      // A mower: its body, and its blades in front
+      const int x = game.mowerLeft(row, i), blades = 4;
+      drawPart(x, y + 3, lane.length, CELL - 6, mixColors(colors.surface, colors.accent, 45));
+      drawPart(lane.speed > 0 ? x + lane.length - blades : x, y + 1, blades, CELL - 2, mixColors(colors.surface, colors.accent, 70));
+    }
+  }
+
+  if (!game.carrying) {
+    fillDisc(boardLeft + game.snack * CELL + (CELL - SNACK) / 2, boardTop + (CELL - SNACK) / 2, SNACK, colors.accent);
+  }
+  // The mole has two eyes, or the snack on its back
+  const int moleLeft = boardLeft + game.column * CELL + (CELL - MOLE) / 2, moleTop = boardTop + game.row * CELL + (CELL - MOLE) / 2;
+  fillDisc(moleLeft, moleTop, MOLE, colors.accent);
+  if (game.carrying) {
+    fillDisc(moleLeft + (MOLE - SNACK) / 2, moleTop + (MOLE - SNACK) / 2, SNACK, colors.base);
+  } else {
+    fillBox(moleLeft + 3, moleTop + 4, 2, 2, colors.base);
+    fillBox(moleLeft + MOLE - 5, moleTop + 4, 2, 2, colors.base);
+  }
+  if (!over) drawLives(game.lives, MoleRush::LIVES);
+
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_MOLE], lang.score, game.score, lang.bestScore, best, over ? lang.gameOver : "", over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays until the BOOT button is pressed. Each swipe moves the mole by one cell.
+void playMole() {
+  const uint32_t FRAME_MS = 25;
+  const uint32_t MAX_FRAME_MS = 100;  // a longer frame slows the game down rather than making the mowers jump
+  const uint32_t HIT_DELAY_MS = 700;  // to see what happened
+  const char *const BEST = "bestMole";
+  enum { RUNNING, STOPPED, OVER } state = RUNNING;
+  MoleRush game(random(MoleRush::COLUMNS));
+  uint32_t best = loadBest(BEST), savedBest = best;
+  uint32_t lastFrame = millis(), stopTime = 0;
+  uint32_t late = 0;  // time not played yet, in ms
+
+  drawMole(game, best);
+  while (!isBootPressed()) {
+    if (state != RUNNING) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (state == STOPPED) {
+        if (millis() - stopTime < HIT_DELAY_MS) continue;
+        game.goHome();
+      } else {
+        if (swipe == SWIPE_NONE || millis() - stopTime < RESTART_DELAY_MS) continue;
+        game = MoleRush(random(MoleRush::COLUMNS));
+      }
+      xQueueReset(swipeQueue);
+      late = 0;
+      lastFrame = millis();
+      state = RUNNING;
+      drawMole(game, best);
+      continue;
+    }
+
+    delay(1);  // lets the other tasks run, even if drawing takes the whole frame
+    const uint32_t elapsed = millis() - lastFrame;
+    if (elapsed < FRAME_MS) continue;
+    lastFrame += elapsed;
+    int dx, dy;
+    swipeDirection(nextSwipe(0), &dx, &dy);  // no swipe = no movement
+    game.hop(dx, dy);
+
+    late += min(elapsed, MAX_FRAME_MS);
+    for (; late >= MoleRush::STEP_MS && state == RUNNING; late -= MoleRush::STEP_MS) {
+      if (game.step(random(MoleRush::COLUMNS)) != MoleRush::HIT) continue;
+      state = game.lives == 0 ? OVER : STOPPED;
+      stopTime = millis();
+    }
+    best = max(best, (uint32_t)game.score);
+    drawMole(game, best);
+    if (state == OVER && best != savedBest) {
+      saveBest(BEST, best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest(BEST, best);
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -1556,6 +1667,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_FLAPPY) {
     playFlappy();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_MOLE) {
+    playMole();
     drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
