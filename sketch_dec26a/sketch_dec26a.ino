@@ -27,6 +27,7 @@
 #include "game_connect4.h"
 #include "game_flappy.h"
 #include "game_frogger.h"
+#include "game_maze.h"
 #include "game_pacman.h"
 #include "game_pinball.h"
 #include "game_pong.h"
@@ -97,9 +98,9 @@ enum { MAIN_BROWSE, MAIN_GAMES, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
 enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
 
 // Games, in the order of the screen. Their names are the same in all languages.
-const char *const GAMES[] = {"2048", "Blackjack", "Break-brick", "Chess", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
+const char *const GAMES[] = {"2048", "Blackjack", "Break-brick", "Chess", "Connect 4", "Flappy Bird", "Frogger", "Maze", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BLACKJACK = 1, GAME_BREAKBRICK = 2, GAME_CHESS = 3, GAME_CONNECT4 = 4, GAME_FLAPPY = 5, GAME_MOLE = 6, GAME_PAINT = 7, GAME_PINBALL = 8, GAME_RALLY = 9, GAME_SNAKE = 10, GAME_STARFALL = 11, GAME_STONES = 12;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BLACKJACK = 1, GAME_BREAKBRICK = 2, GAME_CHESS = 3, GAME_CONNECT4 = 4, GAME_FLAPPY = 5, GAME_MOLE = 6, GAME_MAZE = 7, GAME_PAINT = 8, GAME_PINBALL = 9, GAME_RALLY = 10, GAME_SNAKE = 11, GAME_STARFALL = 12, GAME_STONES = 13;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -116,6 +117,7 @@ struct Language {
   const char *score, *bestScore, *gameOver, *gameWon, *playAgain, *exitGame;
   const char *you, *computer, *gameDraw, *check;
   const char *chips, *bet, *dealer, *handLost;
+  const char *seconds;
   const char *betHelp[2], *cardHelp[3];
   const char *reasons[REASON_COUNT];
 };
@@ -130,6 +132,7 @@ const Language LANGUAGES[] = {
    "Score", "Best", "Game over", "You win!", "Swipe: new game", "BOOT: exit",
    "You", "Computer", "Draw", "Check!",
    "Chips", "Bet", "Dealer", "You lose",
+   "Seconds",
    {"Left / right: bet", "Up: deal"}, {"Right: card", "Left: stand", "Up: double"},
    {"The file cannot be read from the SD card. Is the card still in place?",
     "This is not a JPEG file, despite its name. Convert it to JPEG.",
@@ -153,6 +156,7 @@ const Language LANGUAGES[] = {
    "Score", "Record", "Perdu !", "Gagné !", "Glisser : rejouer", "BOOT : quitter",
    "Vous", "Ordinateur", "Égalité", "Échec !",
    "Jetons", "Mise", "Banque", "Perdu !",
+   "Secondes",
    {"Gauche / droite : mise", "Haut : jouer"}, {"Droite : carte", "Gauche : rester", "Haut : doubler"},
    {"Lecture du fichier impossible. La carte SD est-elle toujours en place ?",
     "Ce n'est pas un fichier JPEG, malgré son nom. Convertissez-le en JPEG.",
@@ -176,6 +180,7 @@ const Language LANGUAGES[] = {
    "Puntos", "Récord", "Fin del juego", "¡Has ganado!", "Deslizar: otra vez", "BOOT: salir",
    "Tú", "Ordenador", "Empate", "¡Jaque!",
    "Fichas", "Apuesta", "Banca", "Has perdido",
+   "Segundos",
    {"Izq. / der.: apuesta", "Arriba: jugar"}, {"Derecha: carta", "Izquierda: plantarse", "Arriba: doblar"},
    {"No se puede leer el archivo. ¿Sigue la tarjeta SD en su sitio?",
     "No es un archivo JPEG, a pesar de su nombre. Conviértalo a JPEG.",
@@ -2344,6 +2349,109 @@ void playStones() {
   if (best != savedBest) saveBest(BEST, best);
 }
 
+// ---------- Maze ----------
+
+// "best" is the best time for this size, or 0 if there is none
+void drawMaze(const Maze &game, uint32_t seconds, uint32_t best) {
+  const int WALL = 2;  // thickness
+  static_assert((GAME_BOARD - WALL) % Maze::SIZES[0] == 0 && (GAME_BOARD - WALL) % Maze::SIZES[1] == 0 &&
+                (GAME_BOARD - WALL) % Maze::SIZES[2] == 0 && (GAME_BOARD - WALL) % Maze::SIZES[3] == 0);
+  const int cell = (GAME_BOARD - WALL) / game.size;  // with one wall
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const uint32_t trail = mixColors(colors.surface, colors.accent, 20);
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  fillBox(GAME_LEFT, GAME_TOP, GAME_BOARD, GAME_BOARD, colors.surface);
+  for (int row = 0; row < game.size; row++) {
+    for (int column = 0; column < game.size; column++) {
+      if (game.visited[row][column]) fillBox(GAME_LEFT + column * cell, GAME_TOP + row * cell, cell + WALL, cell + WALL, trail);
+    }
+  }
+  // The top and left walls of each cell, then the right and bottom sides of the maze. The entrance and the exit are open.
+  for (int row = 0; row < game.size; row++) {
+    for (int column = 0; column < game.size; column++) {
+      const int left = GAME_LEFT + column * cell, top = GAME_TOP + row * cell;
+      const bool isEntrance = column == 0 && row == game.startRow;
+      if (!game.isOpen(column, row, Maze::UP)) fillBox(left, top, cell + WALL, WALL, colors.accent);
+      if (!game.isOpen(column, row, Maze::LEFT) && !isEntrance) fillBox(left, top, WALL, cell + WALL, colors.accent);
+    }
+    if (row != game.endRow) fillBox(GAME_LEFT + GAME_BOARD - WALL, GAME_TOP + row * cell, WALL, cell + WALL, colors.accent);
+  }
+  fillBox(GAME_LEFT, GAME_TOP + GAME_BOARD - WALL, GAME_BOARD, WALL, colors.accent);
+
+  const int space = cell - WALL, player = space > 6 ? space - 4 : space - 2;
+  const int margin = WALL + (space - player) / 2;
+  fillBox(GAME_LEFT + game.column * cell + margin, GAME_TOP + game.row * cell + margin, player, player, colors.accent);
+
+  const bool solved = game.isSolved();
+  const String size = String(game.size) + " x " + game.size;
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_MAZE], lang.seconds, seconds, lang.bestScore, best, solved ? lang.gameWon : size.c_str(), solved);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays until the BOOT button is pressed. A swipe makes the player run up to the next choice.
+// The mazes get larger and larger. The time starts with the first swipe.
+void playMaze() {
+  const uint32_t STEP_MS = 35;
+  int level = 0;
+  Maze game(level, esp_random());
+  auto bestKey = [&]() { return String("bestMaze") + game.size; };
+  uint32_t best = loadBest(bestKey().c_str());
+  uint32_t startTime = 0, lastStep = 0, seconds = 0;
+  bool started = false;
+
+  drawMaze(game, seconds, best);
+  while (!isBootPressed()) {
+    if (game.isSolved()) {
+      if (nextSwipe(20) == SWIPE_NONE || millis() - lastStep < RESTART_DELAY_MS) continue;
+      level = min(level + 1, Maze::LEVELS - 1);
+      game = Maze(level, esp_random());
+      best = loadBest(bestKey().c_str());
+      started = false;
+      seconds = 0;
+      drawMaze(game, seconds, best);
+      continue;
+    }
+
+    bool changed = false;
+    if (game.direction == Maze::NOWHERE) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      int side = Maze::NOWHERE;
+      if (swipe == SWIPE_RIGHT) side = Maze::RIGHT;
+      else if (swipe == SWIPE_DOWN) side = Maze::DOWN;
+      else if (swipe == SWIPE_LEFT) side = Maze::LEFT;
+      else if (swipe == SWIPE_UP) side = Maze::UP;
+      if (side != Maze::NOWHERE && !started) {
+        started = true;
+        startTime = millis();
+      }
+      if (side != Maze::NOWHERE) game.run(side);
+    } else if (millis() - lastStep >= STEP_MS) {
+      // The swipes made during a run wait for its end
+      lastStep = millis();
+      game.step();
+      changed = true;
+    } else {
+      delay(2);
+    }
+
+    const uint32_t newSeconds = started ? (millis() - startTime) / 1000 : 0;
+    if (newSeconds != seconds) {
+      seconds = newSeconds;
+      changed = true;
+    }
+    if (!changed) continue;
+    const bool isBest = game.isSolved() && (best == 0 || seconds < best);
+    if (isBest) best = max(seconds, (uint32_t)1);  // 0 = no time yet
+    drawMaze(game, seconds, best);
+    if (isBest) saveBest(bestKey().c_str(), best);
+  }
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -2489,6 +2597,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_BLACKJACK) {
     playBlackjack();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_MAZE) {
+    playMaze();
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_FLAPPY) {
     playFlappy();
