@@ -24,7 +24,7 @@
 #include "game_breakbrick.h"
 #include "game_connect4.h"
 #include "game_flappy.h"
-#include "game_mole.h"
+#include "game_frogger.h"
 #include "game_snake.h"
 #include "image_decoder.h"
 
@@ -90,7 +90,7 @@ enum { MAIN_BROWSE, MAIN_GAMES, MAIN_OPTIONS, MAIN_SHUTDOWN, MAIN_COUNT };
 enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPTIONS_COUNT };
 
 // Games, in the order of the screen. Their names are the same in all languages.
-const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Mole Rush", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
+const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
 const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_SNAKE = 8;  // positions in GAMES
 
