@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush and Snake exist for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush, Paint Run and Snake exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -25,6 +25,7 @@
 #include "game_connect4.h"
 #include "game_flappy.h"
 #include "game_frogger.h"
+#include "game_pacman.h"
 #include "game_snake.h"
 #include "image_decoder.h"
 
@@ -92,7 +93,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_SNAKE = 8;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_SNAKE = 8;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -1519,6 +1520,112 @@ void playMole() {
   if (best != savedBest) saveBest(BEST, best);
 }
 
+// ---------- Paint Run ----------
+
+void drawPaint(const PaintRun &game, uint32_t best) {
+  const int CELL = PaintRun::CELL, MOVER = 10, BUCKET = 6;
+  static_assert(PaintRun::SIZE * PaintRun::CELL == GAME_BOARD);
+  const int BLINK_STEPS = 100;  // the sponges blink before they move again
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const uint32_t paint = mixColors(colors.base, colors.accent, 35);
+  const bool over = game.lives == 0;
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  for (int row = 0; row < PaintRun::SIZE; row++) {
+    for (int column = 0; column < PaintRun::SIZE; column++) {
+      const int left = GAME_LEFT + column * CELL, top = GAME_TOP + row * CELL;
+      const PaintRun::Floor cell = game.cells[row][column];
+      if (cell == PaintRun::WALL) fillBox(left, top, CELL, CELL, colors.surface);
+      if (cell == PaintRun::PAINTED) fillBox(left, top, CELL, CELL, paint);
+      if (cell == PaintRun::BUCKET) fillBox(left + (CELL - BUCKET) / 2, top + (CELL - BUCKET) / 2, BUCKET, BUCKET, colors.accent);
+    }
+  }
+
+  const int margin = (CELL - MOVER) / 2;
+  fillDisc(GAME_LEFT + game.drop.left() + margin, GAME_TOP + game.drop.top() + margin, MOVER, colors.accent);
+  // The sponges are squares with four holes, darker when they are stopped
+  const bool stopped = game.stopSteps > BLINK_STEPS || game.stopSteps / 10 % 2 == 1;
+  for (int i = 0; i < game.spongeCount(); i++) {
+    const int left = GAME_LEFT + game.sponges[i].left() + margin, top = GAME_TOP + game.sponges[i].top() + margin;
+    fillTile(left, top, MOVER, stopped ? mixColors(colors.base, colors.accent, 60) : colors.accent);
+    for (int hole = 0; hole < 4; hole++) fillBox(left + 2 + hole % 2 * 4, top + 2 + hole / 2 * 4, 2, 2, colors.base);
+  }
+  if (!over) drawLives(game.lives, PaintRun::LIVES);
+
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_PAINT], lang.score, game.score, lang.bestScore, best, over ? lang.gameOver : "", over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays until the BOOT button is pressed. A swipe gives the direction to take at the next crossing.
+// The game waits for a swipe at the start, after each new maze and after each lost life.
+void playPaint() {
+  const uint32_t FRAME_MS = 25;
+  const uint32_t MAX_FRAME_MS = 100;  // a longer frame slows the game down rather than making the sponges jump
+  const uint32_t STOP_DELAY_MS = 700;  // to see what happened
+  const char *const BEST = "bestPaint";
+  enum { WAITING, RUNNING, STOPPED, OVER } state = WAITING;
+  PaintRun game(esp_random());
+  uint32_t best = loadBest(BEST), savedBest = best;
+  uint32_t lastFrame = 0, stopTime = 0;
+  uint32_t late = 0;  // time not played yet, in ms
+
+  drawPaint(game, best);
+  while (!isBootPressed()) {
+    int dx, dy;
+    if (state != RUNNING) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (state == STOPPED) {
+        if (millis() - stopTime < STOP_DELAY_MS) continue;
+        xQueueReset(swipeQueue);
+        state = WAITING;
+        // After a new maze, everyone is already at the start
+        game.goToStart();
+        drawPaint(game, best);
+      } else if (swipe == SWIPE_NONE) {
+        continue;
+      } else if (state == WAITING) {
+        swipeDirection(swipe, &dx, &dy);
+        game.turn(dx, dy);
+        late = 0;
+        lastFrame = millis();
+        state = RUNNING;
+      } else if (millis() - stopTime >= RESTART_DELAY_MS) {
+        game = PaintRun(esp_random());
+        state = WAITING;
+        drawPaint(game, best);
+      }
+      continue;
+    }
+
+    delay(1);  // lets the other tasks run, even if drawing takes the whole frame
+    const uint32_t elapsed = millis() - lastFrame;
+    if (elapsed < FRAME_MS) continue;
+    lastFrame += elapsed;
+    for (Swipe swipe = nextSwipe(0); swipe != SWIPE_NONE; swipe = nextSwipe(0)) {
+      swipeDirection(swipe, &dx, &dy);
+      game.turn(dx, dy);
+    }
+
+    late += min(elapsed, MAX_FRAME_MS);
+    for (; late >= PaintRun::STEP_MS && state == RUNNING; late -= PaintRun::STEP_MS) {
+      if (game.step() == PaintRun::MOVED) continue;
+      state = game.lives == 0 ? OVER : STOPPED;
+      stopTime = millis();
+    }
+    best = max(best, (uint32_t)game.score);
+    drawPaint(game, best);
+    if (state == OVER && best != savedBest) {
+      saveBest(BEST, best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest(BEST, best);
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -1664,6 +1771,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_MOLE) {
     playMole();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_PAINT) {
+    playPaint();
     drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
