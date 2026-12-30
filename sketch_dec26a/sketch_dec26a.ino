@@ -11,7 +11,7 @@
 // Images: .jpg or .jpeg files, swipe left or right = back to the folder
 // Books : .txt or .epub files, shown one word at a time,
 //         swipe right = next progress bar, swipe left = back to the folder
-// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush, Paint Run, Pinball, Rally and Snake exist for now.
+// Games : swipes to play, BOOT button = back to the menu. Only 2048, Break-brick, Connect 4, Flappy Bird, Mole Rush, Paint Run, Pinball, Rally, Snake and Starfall exist for now.
 
 #include <Preferences.h>
 #include <U8g2lib.h>
@@ -29,6 +29,7 @@
 #include "game_pinball.h"
 #include "game_pong.h"
 #include "game_snake.h"
+#include "game_spaceinvader.h"
 #include "image_decoder.h"
 
 const int WIDTH = 320;
@@ -95,7 +96,7 @@ enum { OPTIONS_REVERSE, OPTIONS_BRIGHTNESS, OPTIONS_LANGUAGE, OPTIONS_THEME, OPT
 // Games, in the order of the screen. Their names are the same in all languages.
 const char *const GAMES[] = {"2048", "Break-brick", "Connect 4", "Flappy Bird", "Frogger", "Pacman", "Pinball", "Pong", "Snake", "Space Invader", "Tetris"};
 const int GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
-const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_PINBALL = 6, GAME_RALLY = 7, GAME_SNAKE = 8;  // positions in GAMES
+const int GAME_2048 = 0, GAME_BREAKBRICK = 1, GAME_CONNECT4 = 2, GAME_FLAPPY = 3, GAME_MOLE = 4, GAME_PAINT = 5, GAME_PINBALL = 6, GAME_RALLY = 7, GAME_SNAKE = 8, GAME_STARFALL = 9;  // positions in GAMES
 
 // Texts
 struct Language {
@@ -1829,6 +1830,122 @@ void playRally() {
   }
 }
 
+// ---------- Starfall ----------
+
+void drawStarfall(const Starfall &game, uint32_t best) {
+  static_assert(Starfall::SIZE == GAME_BOARD);
+  const int SIZE = Starfall::SIZE, UNIT = Starfall::UNIT;
+  const Language &lang = LANGUAGES[language];
+  const Theme &colors = THEMES[theme];
+  const uint32_t rock = mixColors(colors.surface, colors.accent, 55);
+  const bool over = game.lives == 0;
+  // Draws the part of a rectangle that is inside the board, as the objects come from above
+  auto drawPart = [&](int x, int y, int width, int height, uint32_t rgb) {
+    const int left = max(x, 0), right = min(x + width, SIZE), top = max(y, 0), bottom = min(y + height, SIZE);
+    if (left < right && top < bottom) fillBox(GAME_LEFT + left, GAME_TOP + top, right - left, bottom - top, rgb);
+  };
+  auto drawRock = [&](int x, int y, int radius) {
+    for (int dy = -radius; dy < radius; dy++) {
+      int half = radius;
+      while (half * half + dy * dy > radius * radius) half--;
+      drawPart(x - half, y + dy, 2 * half, 1, rock);
+    }
+    // Its craters
+    drawPart(x - radius / 2, y - radius / 2, radius / 3 + 1, radius / 3 + 1, colors.base);
+    drawPart(x + radius / 4, y + radius / 4, radius / 3 + 1, radius / 3 + 1, colors.base);
+  };
+
+  std::fill(pixels, pixels + WIDTH * HEIGHT, toScreenColor(colors.base));
+  drawPart(0, 0, SIZE, SIZE, mixColors(colors.base, colors.surface, 60));
+  drawPart(0, Starfall::GROUND, SIZE, SIZE - Starfall::GROUND, rock);
+  for (const Starfall::Shot &shot : game.shots) {
+    if (shot.active) drawPart(shot.x - Starfall::SHOT_WIDTH / 2, shot.y / UNIT, Starfall::SHOT_WIDTH, Starfall::SHOT_HEIGHT, colors.accent);
+  }
+  for (const Starfall::Falling &object : game.falling) {
+    const int x = object.x / UNIT, y = object.y / UNIT;
+    if (object.kind == Starfall::STAR) {
+      // A cross with a square in the middle
+      drawPart(x - 5, y - 1, 10, 2, colors.accent);
+      drawPart(x - 1, y - 5, 2, 10, colors.accent);
+      drawPart(x - 3, y - 3, 6, 6, colors.accent);
+    } else if (object.kind != Starfall::NONE) {
+      drawRock(x, y, Starfall::RADIUS[object.kind]);
+    }
+  }
+  // The cannon, with two more barrels for the wide shot, which blink before its end
+  const int BASE = 6, BLINK_STEPS = 150;
+  const int cannonX = game.cannonX(), left = cannonX - Starfall::CANNON_WIDTH / 2;
+  drawPart(left, Starfall::GROUND - BASE, Starfall::CANNON_WIDTH, BASE, colors.accent);
+  drawPart(cannonX - 2, Starfall::CANNON_TOP, 4, Starfall::CANNON_HEIGHT, colors.accent);
+  if (game.wideSteps > BLINK_STEPS || game.wideSteps / 10 % 2 == 1) {
+    drawPart(left, Starfall::CANNON_TOP + 2, 3, Starfall::CANNON_HEIGHT - 2, colors.accent);
+    drawPart(left + Starfall::CANNON_WIDTH - 3, Starfall::CANNON_TOP + 2, 3, Starfall::CANNON_HEIGHT - 2, colors.accent);
+  }
+  if (!over) drawLives(game.lives, Starfall::LIVES);
+
+  u8g2_ClearBuffer(&canvas);
+  u8g2_SetDrawColor(&canvas, 1);
+  drawGameSide(GAMES[GAME_STARFALL], lang.score, game.score, lang.bestScore, best, over ? lang.gameOver : "", over);
+  paintLayer(colors.accent);
+  sendPixels();
+}
+
+// Plays until the BOOT button is pressed. Swipe left or right to move the cannon by one column; it fires on its own.
+void playStarfall() {
+  const uint32_t FRAME_MS = 25;
+  const uint32_t MAX_FRAME_MS = 100;  // a longer frame slows the game down rather than making the meteors jump
+  const uint32_t STOP_DELAY_MS = 700;  // to see what happened
+  const char *const BEST = "bestStarfall";
+  enum { RUNNING, STOPPED, OVER } state = RUNNING;
+  Starfall game(esp_random());
+  uint32_t best = loadBest(BEST), savedBest = best;
+  uint32_t lastFrame = millis(), stopTime = 0;
+  uint32_t late = 0;  // time not played yet, in ms
+
+  drawStarfall(game, best);
+  while (!isBootPressed()) {
+    if (state != RUNNING) {
+      Swipe swipe = nextSwipe(20);  // short, to notice the button
+      if (state == STOPPED) {
+        if (millis() - stopTime < STOP_DELAY_MS) continue;
+        game.clearSky();
+      } else {
+        if (swipe == SWIPE_NONE || millis() - stopTime < RESTART_DELAY_MS) continue;
+        game = Starfall(esp_random());
+      }
+      xQueueReset(swipeQueue);
+      late = 0;
+      lastFrame = millis();
+      state = RUNNING;
+      drawStarfall(game, best);
+      continue;
+    }
+
+    delay(1);  // lets the other tasks run, even if drawing takes the whole frame
+    const uint32_t elapsed = millis() - lastFrame;
+    if (elapsed < FRAME_MS) continue;
+    lastFrame += elapsed;
+    for (Swipe swipe = nextSwipe(0); swipe != SWIPE_NONE; swipe = nextSwipe(0)) {
+      if (swipe == SWIPE_LEFT) game.moveCannon(-1);
+      else if (swipe == SWIPE_RIGHT) game.moveCannon(1);
+    }
+
+    late += min(elapsed, MAX_FRAME_MS);
+    for (; late >= Starfall::STEP_MS && state == RUNNING; late -= Starfall::STEP_MS) {
+      if (game.step() != Starfall::LANDED) continue;
+      state = game.lives == 0 ? OVER : STOPPED;
+      stopTime = millis();
+    }
+    best = max(best, (uint32_t)game.score);
+    drawStarfall(game, best);
+    if (state == OVER && best != savedBest) {
+      saveBest(BEST, best);
+      savedBest = best;
+    }
+  }
+  if (best != savedBest) saveBest(BEST, best);
+}
+
 // ---------- SD card ----------
 
 // Shows the content of a folder: first its subfolders, then its files, in alphabetical order.
@@ -1983,6 +2100,9 @@ void onSwipeRight() {
     drawMenu();
   } else if (menu == &gamesMenu && gamesMenu.selected == GAME_RALLY) {
     playRally();
+    drawMenu();
+  } else if (menu == &gamesMenu && gamesMenu.selected == GAME_STARFALL) {
+    playStarfall();
     drawMenu();
   } else if (menu == &mainMenu && mainMenu.selected == MAIN_OPTIONS) {
     optionsMenu.selected = 0;
